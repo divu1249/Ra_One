@@ -1,234 +1,439 @@
-import dotenv from 'dotenv';
-import express, { type Request, type Response } from 'express';
+import crypto from 'node:crypto';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { runCognitionLoop } from './server/cognition.ts';
-import { getGeminiApiKey, HydraRouter } from './server/hydra.ts';
-import { LearningEngine } from './server/learning.ts';
-import { EpisodicMemoryStore } from './server/memory.ts';
-import { MutationEngine } from './server/mutation.ts';
-import type { HealthDiagnostics, SSEEventType } from './server/schemas.ts';
-import { WebIntelligenceEngine } from './server/web.ts';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import dotenv from 'dotenv';
+import express, { type NextFunction, type Request, type Response } from 'express';
 
 dotenv.config();
 dotenv.config({ path: '.env.local', override: false });
 
-const resolvedGeminiKey = getGeminiApiKey();
-if (resolvedGeminiKey && !process.env.GEMINI_API_KEY) {
-  process.env.GEMINI_API_KEY = resolvedGeminiKey;
-}
-
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const PORT = 3000;
-const HOST = '0.0.0.0';
-const START_TIME = Date.now();
+export interface ProxyConfig {
+  coreUrl?: string;
+  getApiToken?: () => string;
+  allowedOrigins?: string[];
+  rateLimitMax?: number;
+  rateLimitWindowMs?: number;
+  maxConcurrentChats?: number;
+  trustProxy?: boolean;
+  mountFrontend?: boolean;
+  fetchImpl?: typeof fetch;
+}
 
-const router = new HydraRouter();
-const memoryStore = new EpisodicMemoryStore();
-const mutationEngine = new MutationEngine();
-const learningEngine = new LearningEngine({ mutationEngine });
-const webEngine = new WebIntelligenceEngine(learningEngine.knowledge);
+export function resolveBindHost(env: Record<string, string | undefined> = process.env): string {
+  const raw = (env.RA_ONE_BIND_HOST || env.HOST || '127.0.0.1').trim();
+  return raw || '127.0.0.1';
+}
 
-async function startServer() {
+export function resolveBindPort(env: Record<string, string | undefined> = process.env, fallback = 3000): number {
+  const raw = (env.PORT || '').trim();
+  if (!raw) return fallback;
+  const parsed = Number(raw);
+  if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535) {
+    return parsed;
+  }
+  return fallback;
+}
+
+export function parsePositiveInt(raw: string | undefined, fallback: number, min = 1, max = 100000): number {
+  if (!raw || !raw.trim()) return fallback;
+  const parsed = Number(raw.trim());
+  if (!Number.isInteger(parsed)) return fallback;
+  return Math.max(min, Math.min(max, parsed));
+}
+
+export function normalizeCoreUrl(raw: string | undefined): string {
+  const candidate = (raw || 'http://127.0.0.1:8000').trim().replace(/\/+$/, '');
+  if (!/^https?:\/\/[^\s/]+/i.test(candidate)) {
+    return 'http://127.0.0.1:8000';
+  }
+  return candidate;
+}
+
+export function parseAllowedOrigins(raw: string | undefined): string[] {
+  if (!raw) return [];
+  const origins: string[] = [];
+  const seen = new Set<string>();
+  for (const part of raw.split(',')) {
+    const origin = part.trim().replace(/\/+$/, '');
+    if (!origin || origin === '*') continue;
+    if (!/^https?:\/\//i.test(origin)) continue;
+    if (!seen.has(origin)) {
+      seen.add(origin);
+      origins.push(origin);
+    }
+  }
+  return origins;
+}
+
+export function verifyBearerToken(authHeader: string | undefined, expectedToken: string | undefined): boolean {
+  const expected = (expectedToken || '').trim();
+  if (!expected || !authHeader) return false;
+
+  const trimmed = authHeader.trim();
+  const spaceIdx = trimmed.indexOf(' ');
+  if (spaceIdx <= 0) return false;
+  const scheme = trimmed.slice(0, spaceIdx);
+  const provided = trimmed.slice(spaceIdx + 1).trim();
+  if (scheme.toLowerCase() !== 'bearer' || !provided) return false;
+
+  const providedDigest = crypto.createHash('sha256').update(provided, 'utf8').digest();
+  const expectedDigest = crypto.createHash('sha256').update(expected, 'utf8').digest();
+  return crypto.timingSafeEqual(providedDigest, expectedDigest);
+}
+
+export function resolveClientIp(req: Request, trustProxy: boolean): string {
+  if (trustProxy) {
+    const xff = req.headers['x-forwarded-for'];
+    const raw = Array.isArray(xff) ? xff[0] : xff;
+    if (raw) {
+      const firstHop = raw.split(',')[0]?.trim();
+      if (firstHop) return firstHop;
+    }
+  }
+  return req.socket?.remoteAddress || req.ip || 'unknown';
+}
+
+export class InMemoryRateLimiter {
+  private readonly maxRequests: number;
+  private readonly windowMs: number;
+  private readonly buckets = new Map<string, number[]>();
+  private callCount = 0;
+
+  constructor(maxRequests = 60, windowMs = 60_000) {
+    this.maxRequests = Math.max(1, maxRequests);
+    this.windowMs = Math.max(1000, windowMs);
+  }
+
+  check(key: string, now = Date.now()): { allowed: boolean; retryAfterSeconds: number } {
+    const cutoff = now - this.windowMs;
+    let timestamps = this.buckets.get(key);
+    if (!timestamps) {
+      timestamps = [];
+      this.buckets.set(key, timestamps);
+    }
+
+    while (timestamps.length > 0 && timestamps[0] <= cutoff) {
+      timestamps.shift();
+    }
+
+    if (timestamps.length >= this.maxRequests) {
+      const oldest = timestamps[0];
+      const retryAfterSeconds = Math.max(1, Math.ceil((this.windowMs - (now - oldest)) / 1000));
+      return { allowed: false, retryAfterSeconds };
+    }
+
+    timestamps.push(now);
+    this.callCount += 1;
+    if (this.callCount % 250 === 0) {
+      for (const [bucketKey, vals] of this.buckets.entries()) {
+        if (vals.length === 0 || vals[vals.length - 1] <= cutoff) {
+          this.buckets.delete(bucketKey);
+        }
+      }
+    }
+    return { allowed: true, retryAfterSeconds: 0 };
+  }
+}
+
+export class ConcurrencyLimiter {
+  private readonly maxConcurrent: number;
+  private active = 0;
+
+  constructor(maxConcurrent = 4) {
+    this.maxConcurrent = Math.max(1, maxConcurrent);
+  }
+
+  get activeCount(): number {
+    return this.active;
+  }
+
+  tryAcquire(): boolean {
+    if (this.active >= this.maxConcurrent) {
+      return false;
+    }
+    this.active += 1;
+    return true;
+  }
+
+  release(): void {
+    if (this.active > 0) {
+      this.active -= 1;
+    }
+  }
+}
+
+export async function createProxyApp(config: ProxyConfig = {}) {
+  const coreUrl = normalizeCoreUrl(config.coreUrl ?? process.env.RA_ONE_CORE_URL);
+  const getApiToken = config.getApiToken ?? (() => (process.env.RA_ONE_API_TOKEN || '').trim());
+  const allowedOrigins = config.allowedOrigins ?? parseAllowedOrigins(process.env.RA_ONE_ALLOWED_ORIGINS);
+  const trustProxy = config.trustProxy ?? (process.env.RA_ONE_TRUST_PROXY || 'false').trim().toLowerCase() === 'true';
+  const rateLimitMax = config.rateLimitMax ?? parsePositiveInt(process.env.RA_ONE_RATE_LIMIT_REQUESTS, 60, 1, 10000);
+  const rateLimitWindowMs =
+    config.rateLimitWindowMs ?? parsePositiveInt(process.env.RA_ONE_RATE_LIMIT_WINDOW_SECONDS, 60, 1, 3600) * 1000;
+  const maxConcurrentChats =
+    config.maxConcurrentChats ?? parsePositiveInt(process.env.RA_ONE_MAX_CONCURRENT_CHATS, 4, 1, 128);
+  const fetchFn = config.fetchImpl ?? globalThis.fetch;
+
+  const rateLimiter = new InMemoryRateLimiter(rateLimitMax, rateLimitWindowMs);
+  const chatLimiter = new ConcurrencyLimiter(maxConcurrentChats);
+
   const app = express();
+  app.disable('x-powered-by');
   app.use(express.json({ limit: '1mb' }));
 
-  app.get('/health', async (_req: Request, res: Response) => {
-    const freeProbe = await router.probeFreeLlmApiHealth();
-    const providers = router.getProviderStatuses();
-    const activeTier = router.currentTier();
-    const hasHealthy = providers.some((p) => p.healthy);
-    const tools = await learningEngine.listLearnedTools();
-    const knowledgeAll = await learningEngine.knowledge.listAll();
-
-    const diagnostics: HealthDiagnostics = {
-      status: activeTier === 'TIER_0' ? 'online' : hasHealthy ? 'degraded' : 'degraded',
-      core: 'RA.ONE 2.0 // H.A.R.T.',
-      active_tier: activeTier,
-      active_provider: router.activeProvider,
-      uptime_seconds: Math.round((Date.now() - START_TIME) / 10) / 100,
-      providers,
-      episodic_memory: await memoryStore.status(),
-      sandbox: {
-        ready: true,
-        python_executable: 'python3',
-        timeout_seconds: Number(process.env.SANDBOX_TIMEOUT_SECONDS || 10),
-      },
-      offline_queue_depth: await router.queue.pendingCount(),
-      web_engine: 'ready',
-      learned_tools: tools.map((t) => t.name),
-      learned_tools_count: tools.length,
-      knowledge_docs: knowledgeAll.documents_count,
-      knowledge_docs_count: knowledgeAll.documents_count,
-      snapshots_count: await mutationEngine.snapshotsCount(),
-      freellmapi: freeProbe.status,
-      freellmapi_models_available: freeProbe.models_available,
-      last_routed_via: freeProbe.last_routed_via,
-    };
-    res.json(diagnostics);
-  });
-
-  app.get('/memory', async (_req: Request, res: Response) => {
-    res.json({
-      status: await memoryStore.status(),
-      episodes: await memoryStore.listEpisodes(30),
-    });
-  });
-
-  app.get('/knowledge', async (_req: Request, res: Response) => {
-    res.json(await learningEngine.knowledge.listAll());
-  });
-
-  app.get('/tools/learned', async (_req: Request, res: Response) => {
-    const tools = await learningEngine.listLearnedTools();
-    res.json({
-      count: tools.length,
-      tools,
-    });
-  });
-
-  app.get('/mutations', async (_req: Request, res: Response) => {
-    res.json({
-      allow_live_mutations: mutationEngine.isLiveMutationsEnabled(),
-      snapshots_count: await mutationEngine.snapshotsCount(),
-      mutations: await mutationEngine.loadLedger(),
-    });
-  });
-
-  app.post('/mutations/rollback', async (_req: Request, res: Response) => {
-    const result = await mutationEngine.rollbackLatest();
-    if (!result.ok) {
-      res.status(404).json(result);
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin.replace(/\/+$/, '') : '';
+    if (originHeader && allowedOrigins.includes(originHeader)) {
+      res.setHeader('Access-Control-Allow-Origin', originHeader);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
+    }
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
       return;
     }
-    res.json(result);
+    next();
   });
 
-  app.post('/mutations/:id/apply', async (req: Request, res: Response) => {
-    const id = typeof req.params.id === 'string' ? req.params.id : '';
-    const result = await mutationEngine.applyMutation(id, true);
-    if (!result.ok) {
-      res.status(400).json(result);
+  const enforceRateLimit = (req: Request, res: Response, next: NextFunction) => {
+    const clientIp = resolveClientIp(req, trustProxy);
+    const { allowed, retryAfterSeconds } = rateLimiter.check(clientIp);
+    if (!allowed) {
+      res.setHeader('Retry-After', String(retryAfterSeconds));
+      res.status(429).json({ error: 'Rate limit exceeded.' });
       return;
     }
-    res.json(result);
-  });
+    next();
+  };
 
-  app.post('/mutations/:id/rollback', async (req: Request, res: Response) => {
-    const id = typeof req.params.id === 'string' ? req.params.id : '';
-    const result = await mutationEngine.rollbackMutation(id);
-    if (!result.ok) {
-      res.status(404).json(result);
+  const requireAuth = (req: Request, res: Response, next: NextFunction) => {
+    const expected = getApiToken();
+    if (!verifyBearerToken(req.headers.authorization, expected)) {
+      res.setHeader('WWW-Authenticate', 'Bearer');
+      res.status(401).json({ error: 'Unauthorized: valid Bearer token required.' });
       return;
     }
-    res.json(result);
-  });
+    next();
+  };
 
-  app.get('/queue', async (_req: Request, res: Response) => {
-    res.json({
-      pending_count: await router.queue.pendingCount(),
-      items: await router.queue.listPending(),
-    });
-  });
-
-  app.post('/queue/flush', async (_req: Request, res: Response) => {
-    const pending = await router.queue.listPending();
-    const results: Array<{ id: number; status: string }> = [];
-    for (const item of pending) {
-      const outcome = await runCognitionLoop({
-        task: item.task,
-        mode: 'live',
-        router,
-        memory: memoryStore,
-        mutationEngine,
-        learningEngine,
-        webEngine,
-        emit: () => {},
-      });
-      if (outcome.status !== 'queued') {
-        await router.queue.markFlushed(item.id);
-      }
-      results.push({ id: item.id, status: outcome.status });
-    }
-    res.json({ flushed: results.filter((r) => r.status !== 'queued').length, results });
-  });
-
-  const handleChat = async (req: Request, res: Response) => {
-    const message = typeof req.body?.message === 'string' ? req.body.message.trim() : '';
-    const maxIterations = typeof req.body?.max_iterations === 'number' ? req.body.max_iterations : undefined;
-    const targetFile = typeof req.body?.target_file === 'string' ? req.body.target_file : null;
-    const mode = req.body?.mode === 'drill' ? 'drill' : 'live';
-
-    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
-    res.setHeader('Cache-Control', 'no-cache, no-transform');
-    res.setHeader('Connection', 'keep-alive');
-    res.setHeader('Access-Control-Allow-Origin', '*');
-
-    const emit = (type: SSEEventType, content: string) => {
-      if (!res.writableEnded) {
-        res.write(`data: ${JSON.stringify({ type, content })}\n\n`);
-      }
-    };
+  app.get('/health', enforceRateLimit, async (req: Request, res: Response) => {
+    const expected = getApiToken();
+    const isAuthenticated = verifyBearerToken(req.headers.authorization, expected);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
 
     try {
-      if (!message) {
-        emit('error', '[FAULT] Empty directive received.');
-        res.end();
+      const headers: Record<string, string> = {};
+      if (isAuthenticated && req.headers.authorization) {
+        headers.Authorization = req.headers.authorization;
+      }
+      const upstream = await fetchFn(`${coreUrl}/health`, {
+        method: 'GET',
+        headers,
+        signal: controller.signal,
+      });
+      const text = await upstream.text();
+      let data: Record<string, unknown> = {};
+      try {
+        data = JSON.parse(text) as Record<string, unknown>;
+      } catch {
+        data = {};
+      }
+
+      if (!isAuthenticated) {
+        const statusValue = data.status === 'online' ? 'online' : upstream.ok ? 'degraded' : 'offline';
+        res.status(upstream.ok ? 200 : 503).json({
+          status: statusValue,
+          core: 'RA.ONE 2.0 // H.A.R.T.',
+          auth_required: true,
+        });
         return;
       }
 
-      await runCognitionLoop({
-        task: message,
-        maxIterations,
-        targetFile,
-        mode,
-        router,
-        memory: memoryStore,
-        mutationEngine,
-        learningEngine,
-        webEngine,
-        emit,
-      });
-    } catch (err) {
-      emit('error', `CRITICAL FAILURE: ${err instanceof Error ? err.message : String(err)}`);
+      res.status(upstream.status).json(data);
+    } catch {
+      if (!isAuthenticated) {
+        res.status(503).json({
+          status: 'offline',
+          core: 'RA.ONE 2.0 // H.A.R.T.',
+          auth_required: true,
+        });
+        return;
+      }
+      res.status(502).json({ error: 'Upstream ra_one_core unreachable.' });
     } finally {
+      clearTimeout(timer);
+    }
+  });
+
+  const proxyJson = (upstreamPathBuilder: (req: Request) => string) => {
+    return async (req: Request, res: Response) => {
+      const targetUrl = `${coreUrl}${upstreamPathBuilder(req)}`;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 30000);
+
+      try {
+        const headers: Record<string, string> = {};
+        if (req.headers.authorization) {
+          headers.Authorization = req.headers.authorization;
+        }
+        const init: RequestInit = {
+          method: req.method,
+          headers,
+          signal: controller.signal,
+        };
+        if (req.method !== 'GET' && req.method !== 'HEAD') {
+          headers['Content-Type'] = 'application/json';
+          init.body = JSON.stringify(req.body ?? {});
+        }
+
+        const upstream = await fetchFn(targetUrl, init);
+        const contentType = upstream.headers.get('content-type') || 'application/json';
+        const bodyText = await upstream.text();
+        res.status(upstream.status).setHeader('Content-Type', contentType).send(bodyText);
+      } catch {
+        res.status(502).json({ error: 'Upstream ra_one_core unreachable.' });
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+  };
+
+  app.get('/memory', enforceRateLimit, requireAuth, proxyJson(() => '/memory'));
+  app.get('/knowledge', enforceRateLimit, requireAuth, proxyJson(() => '/knowledge'));
+  app.get('/tools/learned', enforceRateLimit, requireAuth, proxyJson(() => '/tools/learned'));
+  app.get('/mutations', enforceRateLimit, requireAuth, proxyJson(() => '/mutations'));
+  app.post('/mutations/rollback', enforceRateLimit, requireAuth, proxyJson(() => '/mutations/rollback'));
+  app.post(
+    '/mutations/:id/apply',
+    enforceRateLimit,
+    requireAuth,
+    proxyJson((req) => `/mutations/${encodeURIComponent(String(req.params.id || ''))}/apply`)
+  );
+  app.post(
+    '/mutations/:id/rollback',
+    enforceRateLimit,
+    requireAuth,
+    proxyJson((req) => `/mutations/${encodeURIComponent(String(req.params.id || ''))}/rollback`)
+  );
+  app.get('/queue', enforceRateLimit, requireAuth, proxyJson(() => '/queue'));
+  app.post('/queue/flush', enforceRateLimit, requireAuth, proxyJson(() => '/queue/flush'));
+
+  const handleChatProxy = async (req: Request, res: Response) => {
+    if (!chatLimiter.tryAcquire()) {
+      res.setHeader('Retry-After', '5');
+      res.status(429).json({ error: 'Concurrent /chat capacity exceeded. Retry shortly.' });
+      return;
+    }
+
+    const controller = new AbortController();
+    const onClientClose = () => {
+      if (!res.writableEnded) {
+        controller.abort();
+      }
+    };
+    res.on('close', onClientClose);
+
+    try {
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream',
+      };
+      if (req.headers.authorization) {
+        headers.Authorization = req.headers.authorization;
+      }
+
+      const upstream = await fetchFn(`${coreUrl}/chat`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(req.body ?? {}),
+        signal: controller.signal,
+      });
+
+      if (!upstream.ok || !upstream.body) {
+        const contentType = upstream.headers.get('content-type') || 'application/json';
+        const errBody = await upstream.text();
+        res.status(upstream.status).setHeader('Content-Type', contentType).send(errBody);
+        return;
+      }
+
+      res.status(200);
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+
+      const reader = upstream.body.getReader();
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0 && !res.writableEnded) {
+          res.write(Buffer.from(value));
+        }
+      }
       if (!res.writableEnded) {
         res.end();
       }
+    } catch {
+      if (!res.headersSent) {
+        res.status(502).json({ error: 'Upstream ra_one_core unreachable.' });
+      } else if (!res.writableEnded) {
+        res.end();
+      }
+    } finally {
+      res.off('close', onClientClose);
+      chatLimiter.release();
     }
   };
 
-  app.post('/chat', handleChat);
-  app.post('/api/chat', handleChat);
+  app.post('/chat', enforceRateLimit, requireAuth, handleChatProxy);
+  app.post('/api/chat', enforceRateLimit, requireAuth, handleChatProxy);
 
-  if (process.env.NODE_ENV !== 'production') {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      root: path.resolve(__dirname, 'ra_one_terminal'),
-      server: {
-        middlewareMode: true,
-        hmr: false,
-        ws: false,
-      },
-      appType: 'spa',
-    });
-    app.use(vite.middlewares);
-  } else {
-    const distPath = path.resolve(__dirname, 'ra_one_terminal', 'dist');
-    app.use(express.static(distPath));
-    app.get('*', (_req: Request, res: Response) => {
-      res.sendFile(path.join(distPath, 'index.html'));
-    });
+  if (config.mountFrontend !== false) {
+    if (process.env.NODE_ENV !== 'production') {
+      const { createServer: createViteServer } = await import('vite');
+      const vite = await createViteServer({
+        root: path.resolve(__dirname, 'ra_one_terminal'),
+        server: {
+          middlewareMode: true,
+          hmr: false,
+          ws: false,
+        },
+        appType: 'spa',
+      });
+      app.use(vite.middlewares);
+    } else {
+      const distPath = path.resolve(__dirname, 'ra_one_terminal', 'dist');
+      app.use(express.static(distPath));
+      app.get('*', (_req: Request, res: Response) => {
+        res.sendFile(path.join(distPath, 'index.html'));
+      });
+    }
   }
 
-  app.listen(PORT, HOST, () => {
-    console.log(`Server listening on http://localhost:${PORT} (bound to ${HOST}:${PORT})`);
+  return app;
+}
+
+export async function startServer() {
+  const host = resolveBindHost();
+  const port = resolveBindPort();
+  const app = await createProxyApp({ mountFrontend: true });
+  return app.listen(port, host, () => {
+    console.log(`Server listening on http://${host}:${port}`);
   });
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start RA.ONE 2.0 server:', err);
-  process.exit(1);
-});
+const isMainModule =
+  typeof process.argv[1] === 'string' && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+
+if (isMainModule) {
+  startServer().catch((err) => {
+    console.error('Failed to start RA.ONE 2.0 proxy server:', err);
+    process.exit(1);
+  });
+}

@@ -1,4 +1,29 @@
-﻿tts_cache/
+# Python & virtualenvs
 __pycache__/
+*.py[cod]
+*$py.class
 venv/
+.venv/
+
+# Secrets & environment overrides
 .env
+.env.*
+!.env.example
+credentials.json
+
+# Node / Vite / frontend build artifacts
+node_modules/
+dist/
+ra_one_terminal/node_modules/
+ra_one_terminal/dist/
+
+# Runtime state, databases, snapshots, learned code, and legacy voice cache
+*.db
+*.sqlite
+*.sqlite3
+*.wav
+.raone_snapshots/
+tts_cache/
+ra_one_core/tools/learned/
+tools/learned/
+data/

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Play, ShieldAlert, GitCompare, Trash2, TerminalSquare, ShieldCheck, Cpu, Sliders } from 'lucide-react';
+import { Play, ShieldAlert, GitCompare, Trash2, TerminalSquare, ShieldCheck, Cpu, Sliders, Lock, Unlock } from 'lucide-react';
 import HudHeader from './components/HudHeader';
 import LeftNavRail from './components/LeftNavRail';
 import HudFooter from './components/HudFooter';
@@ -56,6 +56,11 @@ export default function App() {
   const [runMetrics, setRunMetrics] = useState(INITIAL_RUN_METRICS);
   const [isRunning, setIsRunning] = useState(false);
 
+  // Session-only Bearer token stored strictly in React memory (never persisted to browser storage)
+  const [apiToken, setApiToken] = useState('');
+  const [tokenInput, setTokenInput] = useState('');
+  const [authRequiredPrompt, setAuthRequiredPrompt] = useState(false);
+
   const [health, setHealth] = useState(null);
   const [healthLoading, setHealthLoading] = useState(false);
   const [episodes, setEpisodes] = useState([]);
@@ -71,23 +76,44 @@ export default function App() {
     decision: 0,
   });
 
+  const buildAuthHeaders = useCallback(
+    (extra = {}) => {
+      const trimmed = apiToken.trim();
+      return trimmed ? { ...extra, Authorization: `Bearer ${trimmed}` } : { ...extra };
+    },
+    [apiToken]
+  );
+
   const fetchHealth = useCallback(async () => {
     setHealthLoading(true);
     try {
-      const res = await fetch('/health');
-      if (res.ok) {
-        setHealth(await res.json());
+      const res = await fetch('/health', { headers: buildAuthHeaders() });
+      const data = await res.json().catch(() => null);
+      if (data) {
+        setHealth(data);
+        if (data.auth_required && !apiToken.trim()) {
+          setAuthRequiredPrompt(true);
+        } else if (res.ok && data.providers) {
+          setAuthRequiredPrompt(false);
+        }
+      }
+      if (res.status === 401) {
+        setAuthRequiredPrompt(true);
       }
     } catch {
       // Keep prior snapshot on transient error
     } finally {
       setHealthLoading(false);
     }
-  }, []);
+  }, [apiToken, buildAuthHeaders]);
 
   const fetchMemory = useCallback(async () => {
     try {
-      const res = await fetch('/memory');
+      const res = await fetch('/memory', { headers: buildAuthHeaders() });
+      if (res.status === 401) {
+        setAuthRequiredPrompt(true);
+        return;
+      }
       if (res.ok) {
         const data = await res.json();
         setEpisodes(Array.isArray(data.episodes) ? data.episodes : []);
@@ -95,17 +121,40 @@ export default function App() {
     } catch {
       // Ignore memory sync failure
     }
-  }, []);
+  }, [buildAuthHeaders]);
 
   useEffect(() => {
     fetchHealth();
     fetchMemory();
   }, [fetchHealth, fetchMemory]);
 
+  const handleUnlockSession = (e) => {
+    e.preventDefault();
+    const cleaned = tokenInput.trim();
+    if (!cleaned) return;
+    setApiToken(cleaned);
+    setTokenInput('');
+    setAuthRequiredPrompt(false);
+  };
+
+  const handleLockSession = () => {
+    setApiToken('');
+    setTokenInput('');
+    setEpisodes([]);
+    setAuthRequiredPrompt(true);
+  };
+
   const handleFlushQueue = async () => {
     setFlushingQueue(true);
     try {
-      const res = await fetch('/queue/flush', { method: 'POST' });
+      const res = await fetch('/queue/flush', {
+        method: 'POST',
+        headers: buildAuthHeaders(),
+      });
+      if (res.status === 401) {
+        setAuthRequiredPrompt(true);
+        return;
+      }
       if (res.ok) {
         const data = await res.json();
         setLogs((prev) => [
@@ -148,13 +197,18 @@ export default function App() {
     try {
       const response = await fetch('/chat', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           message: trimmed,
           max_iterations: maxIterations,
           mode,
         }),
       });
+
+      if (response.status === 401) {
+        setAuthRequiredPrompt(true);
+        throw new Error('HTTP 401 (Session Bearer token required)');
+      }
 
       if (!response.ok || !response.body) {
         throw new Error(`HTTP ${response.status}`);
@@ -307,6 +361,42 @@ export default function App() {
         />
 
         <main className="flex-1 min-w-0 flex flex-col gap-2.5 min-h-0">
+          {authRequiredPrompt && !apiToken && (
+            <form
+              onSubmit={handleUnlockSession}
+              aria-label="Session Bearer Token Unlock"
+              className="hud-chamfer hud-specular-top relative px-4 py-2 flex flex-wrap items-center justify-between gap-2.5 border border-[#ff1e2d]/40 bg-[#0d070a]/90"
+            >
+              <div className="flex items-center gap-2 text-[11px] font-mono text-[#e6eaf0]">
+                <Lock size={13} className="text-[#ff1e2d] shrink-0" />
+                <span className="uppercase tracking-wider">
+                  CORE AUTH REQUIRED — SESSION MEMORY TOKEN ONLY
+                </span>
+              </div>
+              <div className="flex items-center gap-2 flex-1 max-w-md justify-end">
+                <label htmlFor="session-bearer-input" className="sr-only">
+                  Ra.One API Bearer Token
+                </label>
+                <input
+                  id="session-bearer-input"
+                  type="password"
+                  value={tokenInput}
+                  onChange={(e) => setTokenInput(e.target.value)}
+                  placeholder="Enter RA_ONE_API_TOKEN..."
+                  autoComplete="off"
+                  className="flex-1 min-w-[160px] bg-black/70 border border-white/20 focus:border-[#ff1e2d] text-[#e6eaf0] px-2.5 py-1 text-xs font-mono focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  disabled={!tokenInput.trim()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1 text-[11px] font-mono uppercase tracking-wider bg-[#c8101e] hover:bg-[#ff1e2d] text-white border border-[#ff4f5b]/50 disabled:opacity-40 whitespace-nowrap"
+                >
+                  <Unlock size={12} />
+                  <span>UNLOCK</span>
+                </button>
+              </div>
+            </form>
+          )}
           {activeTab === 'monitor' && (
             <>
               {/* 3-Column Reference HUD Grid */}
@@ -669,6 +759,33 @@ export default function App() {
                         </option>
                       ))}
                     </select>
+                  </div>
+                  <div className="pt-2 border-t border-white/10 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[#c5ccd8]">Session Auth State (RAM Only)</span>
+                      <span className={apiToken ? 'text-[#ff2a38]' : 'text-amber-400'}>
+                        {apiToken ? 'UNLOCKED' : 'LOCKED'}
+                      </span>
+                    </div>
+                    {apiToken ? (
+                      <button
+                        type="button"
+                        onClick={handleLockSession}
+                        className="inline-flex items-center gap-1.5 px-3 py-1 text-[11px] uppercase bg-black/60 hover:bg-[#ff1e2d]/15 text-[#e6eaf0] border border-white/20"
+                      >
+                        <Lock size={12} className="text-[#ff2a38]" />
+                        <span>CLEAR SESSION TOKEN</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setAuthRequiredPrompt(true)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1 text-[11px] uppercase bg-black/60 hover:bg-[#ff1e2d]/15 text-[#e6eaf0] border border-white/20"
+                      >
+                        <Unlock size={12} className="text-[#ff2a38]" />
+                        <span>PROMPT SESSION TOKEN</span>
+                      </button>
+                    )}
                   </div>
                 </div>
 

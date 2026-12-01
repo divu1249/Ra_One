@@ -72,6 +72,7 @@ class HydraProviderStatus(BaseModel):
 class HealthResponse(BaseModel):
     status: Literal["online", "degraded", "offline"]
     core: str = "RA.ONE 2.0 // H.A.R.T."
+    auth_required: bool = True
     active_tier: Literal["TIER_0", "TIER_1", "TIER_2", "TIER_3"]
     active_provider: Optional[str] = None
     uptime_seconds: float
@@ -88,4 +89,3 @@ class HealthResponse(BaseModel):
     freellmapi: Literal["ready", "unreachable", "unconfigured"] = "unconfigured"
     freellmapi_models_available: int = 0
     last_routed_via: Optional[str] = None
-
