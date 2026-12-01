@@ -2,15 +2,18 @@ import os
 import re
 import sqlite3
 import time
-from typing import Any, Optional
+from typing import Any
 
-import httpx
+try:
+    import httpx
+except ImportError:
+    httpx = None  # type: ignore[assignment]
 
 
 class EpisodicMemoryStore:
-    """Pillar 5: Continuous Learning episodic memory (ChromaDB default, SQLite fallback, Supabase optional)."""
+    """Pillar 5: Continuous Learning episodic memory (ChromaDB semantic + SQLite primary, Supabase optional)."""
 
-    def __init__(self, sqlite_path: str = "ra_one_episodic_memory.db") -> None:
+    def __init__(self, sqlite_path: str = "data/ra_one_episodic_memory.db") -> None:
         self.sqlite_path = sqlite_path
         self.backend = "sqlite"
         self._chroma_collection: Any = None
@@ -18,6 +21,9 @@ class EpisodicMemoryStore:
         self._init_chroma()
 
     def _init_sqlite(self) -> None:
+        parent = os.path.dirname(os.path.abspath(self.sqlite_path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
         with sqlite3.connect(self.sqlite_path) as conn:
             conn.execute(
                 """
@@ -37,7 +43,9 @@ class EpisodicMemoryStore:
         try:
             import chromadb
 
-            client = chromadb.PersistentClient(path="./chroma_memory")
+            chroma_path = os.getenv("RA_ONE_CHROMA_PATH", "data/chroma_memory")
+            os.makedirs(chroma_path, exist_ok=True)
+            client = chromadb.PersistentClient(path=chroma_path)
             self._chroma_collection = client.get_or_create_collection(name="ra_one_episodes")
             self.backend = "chromadb"
         except Exception:
@@ -80,6 +88,26 @@ class EpisodicMemoryStore:
                 for r in rows
             ]
 
+    def _get_episode_by_id(self, ep_id: int) -> dict[str, Any] | None:
+        with sqlite3.connect(self.sqlite_path) as conn:
+            row = conn.execute(
+                """
+                SELECT id, task_type, task_summary, error_signature, winning_strategy, created_at
+                FROM episodic_memory WHERE id = ?
+                """,
+                (ep_id,),
+            ).fetchone()
+            if not row:
+                return None
+            return {
+                "id": row[0],
+                "task_type": row[1],
+                "task_summary": row[2],
+                "error_signature": row[3],
+                "winning_strategy": row[4],
+                "timestamp": row[5],
+            }
+
     async def record_episode(
         self,
         task_type: str,
@@ -118,7 +146,7 @@ class EpisodicMemoryStore:
 
         supabase_url = os.getenv("SUPABASE_URL", "").strip()
         supabase_key = os.getenv("SUPABASE_KEY", "").strip()
-        if supabase_url and supabase_key:
+        if httpx is not None and supabase_url and supabase_key:
             try:
                 async with httpx.AsyncClient(timeout=5.0) as client:
                     await client.post(
@@ -158,23 +186,40 @@ class EpisodicMemoryStore:
         if not episodes:
             return []
 
-        scored: list[tuple[int, int, dict[str, Any]]] = []
-        for ep in episodes:
-            haystack = f"{ep['task_type']} {ep['task_summary']} {ep['error_signature']} {ep['winning_strategy']}".lower()
-            ep_tokens = {t for t in re.findall(r"[a-z0-9_]{2,}", haystack) if t not in stopwords}
-            overlap = len(tokens & ep_tokens)
-            if overlap > 0:
-                scored.append((overlap, int(ep.get("id", 0)), ep))
-        scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
-        results = [item[2] for item in scored[:top_k]]
+        results_by_id: dict[int, tuple[float, dict[str, Any]]] = {}
 
-        if len(results) < top_k:
-            seen_ids = {int(r.get("id", 0)) for r in results}
+        # Semantic recall from ChromaDB when available
+        if self._chroma_collection is not None and query.strip():
+            try:
+                total = min(len(episodes), top_k * 2)
+                chroma_res = self._chroma_collection.query(query_texts=[query], n_results=max(1, total))
+                ids_list = (chroma_res.get("ids") or [[]])[0]
+                dists_list = (chroma_res.get("distances") or [[]])[0]
+                for idx, raw_id in enumerate(ids_list):
+                    if isinstance(raw_id, str) and raw_id.startswith("ep_"):
+                        ep_id = int(raw_id[3:])
+                        dist = float(dists_list[idx]) if idx < len(dists_list) else 1.0
+                        if dist <= 1.25:
+                            ep = self._get_episode_by_id(ep_id)
+                            if ep is not None:
+                                results_by_id[ep_id] = (max(0.1, 2.0 - dist), ep)
+            except Exception:
+                pass
+
+        # Keyword overlap recall from SQLite
+        if tokens:
             for ep in episodes:
-                ep_id = int(ep.get("id", 0))
-                if ep_id not in seen_ids:
-                    results.append(ep)
-                    seen_ids.add(ep_id)
-                if len(results) >= top_k:
-                    break
-        return results
+                haystack = f"{ep['task_type']} {ep['task_summary']} {ep['error_signature']} {ep['winning_strategy']}".lower()
+                ep_tokens = {t for t in re.findall(r"[a-z0-9_]{2,}", haystack) if t not in stopwords}
+                overlap = len(tokens & ep_tokens)
+                if overlap > 0:
+                    ep_id = int(ep.get("id", 0))
+                    prev_score = results_by_id[ep_id][0] if ep_id in results_by_id else 0.0
+                    results_by_id[ep_id] = (prev_score + float(overlap), ep)
+
+        ranked = sorted(
+            results_by_id.values(),
+            key=lambda item: (item[0], int(item[1].get("id", 0))),
+            reverse=True,
+        )
+        return [item[1] for item in ranked[:top_k]]

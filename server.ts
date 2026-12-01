@@ -89,8 +89,11 @@ export function resolveClientIp(req: Request, trustProxy: boolean): string {
     const xff = req.headers['x-forwarded-for'];
     const raw = Array.isArray(xff) ? xff[0] : xff;
     if (raw) {
-      const firstHop = raw.split(',')[0]?.trim();
-      if (firstHop) return firstHop;
+      const hops = raw
+        .split(',')
+        .map((part) => part.trim())
+        .filter(Boolean);
+      if (hops.length > 0) return hops[hops.length - 1];
     }
   }
   return req.socket?.remoteAddress || req.ip || 'unknown';

@@ -79,9 +79,9 @@ def resolve_client_ip(
     trust_proxy: bool = False,
 ) -> str:
     if trust_proxy and x_forwarded_for:
-        first_hop = x_forwarded_for.split(",", 1)[0].strip()
-        if first_hop:
-            return first_hop
+        hops = [part.strip() for part in x_forwarded_for.split(",") if part.strip()]
+        if hops:
+            return hops[-1]
     cleaned = (remote_addr or "").strip()
     return cleaned or "unknown"
 

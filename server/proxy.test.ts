@@ -246,3 +246,62 @@ test('Proxy enforces strict CORS allowlist, per-IP rate limiting (anti-XFF-spoof
     await core.close();
   }
 });
+
+test('Proxy trustProxy uses rightmost X-Forwarded-For hop and releases chat concurrency slot after abort', async () => {
+  const core = await startMockCore({ chatDelayMs: 120 });
+  const app = await createProxyApp({
+    coreUrl: core.url,
+    getApiToken: () => 'proxy-secret-token',
+    allowedOrigins: ['http://localhost:3000'],
+    rateLimitMax: 2,
+    rateLimitWindowMs: 60_000,
+    maxConcurrentChats: 1,
+    trustProxy: true,
+    mountFrontend: false,
+  });
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address() as AddressInfo;
+  const proxyUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    const authHeaders = { Authorization: 'Bearer proxy-secret-token' };
+
+    // Spoofing different leftmost IPs with same rightmost proxy-appended IP shares the rate limit bucket
+    const ok1 = await fetch(`${proxyUrl}/memory`, {
+      headers: { ...authHeaders, 'X-Forwarded-For': '198.51.100.1, 203.0.113.10' },
+    });
+    assert.equal(ok1.status, 200);
+    const ok2 = await fetch(`${proxyUrl}/memory`, {
+      headers: { ...authHeaders, 'X-Forwarded-For': '198.51.100.2, 203.0.113.10' },
+    });
+    assert.equal(ok2.status, 200);
+    const limited = await fetch(`${proxyUrl}/memory`, {
+      headers: { ...authHeaders, 'X-Forwarded-For': '198.51.100.3, 203.0.113.10' },
+    });
+    assert.equal(limited.status, 429);
+
+    // Abort an active /chat and ensure concurrency slot is freed for the next /chat
+    const ac = new AbortController();
+    const abortedChat = fetch(`${proxyUrl}/chat`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json', 'X-Forwarded-For': '203.0.113.99' },
+      body: JSON.stringify({ message: 'abort-me' }),
+      signal: ac.signal,
+    }).catch(() => null);
+    setTimeout(() => ac.abort(), 25);
+    await abortedChat;
+    await new Promise((r) => setTimeout(r, 40));
+
+    const nextChat = await fetch(`${proxyUrl}/chat`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json', 'X-Forwarded-For': '203.0.113.99' },
+      body: JSON.stringify({ message: 'after-abort' }),
+    });
+    assert.equal(nextChat.status, 200);
+    await nextChat.text();
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await core.close();
+  }
+});

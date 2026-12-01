@@ -1,16 +1,25 @@
 import ast
+import asyncio
 import difflib
+import fcntl
+import hashlib
+import hmac
 import importlib
 import json
 import os
+import posixpath
 import re
+import secrets
 import subprocess
 import sys
+import tempfile
+import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
-from sandbox import run_python_sandbox
+from sandbox import run_python_sandbox, run_python_sandbox_async
 
 
 IMMUTABLE_KERNEL_FILES = {
@@ -18,27 +27,85 @@ IMMUTABLE_KERNEL_FILES = {
     "ra_one_core/mutation_engine.py",
     "sandbox.py",
     "ra_one_core/sandbox.py",
+    "security.py",
+    "ra_one_core/security.py",
     "hydra_router.py",
     "ra_one_core/hydra_router.py",
     "agent_graph.py",
     "ra_one_core/agent_graph.py",
     "main.py",
     "ra_one_core/main.py",
-    "server/mutation.ts",
-    "server/sandbox.ts",
-    "server/hydra.ts",
+    "learning_engine.py",
+    "ra_one_core/learning_engine.py",
+    "web_engine.py",
+    "ra_one_core/web_engine.py",
+    "memory_store.py",
+    "ra_one_core/memory_store.py",
+    "schemas.py",
+    "ra_one_core/schemas.py",
+    "dockerfile",
+    "ra_one_core/dockerfile",
+    "requirements.txt",
+    "ra_one_core/requirements.txt",
+    "docker-compose.yml",
     "server.ts",
+    "package.json",
     ".env",
     ".env.local",
+    ".gitignore",
+}
+
+IMMUTABLE_BASENAMES = {
+    "mutation_engine.py",
+    "sandbox.py",
+    "security.py",
+    "hydra_router.py",
+    "agent_graph.py",
+    "main.py",
+    "learning_engine.py",
+    "web_engine.py",
+    "memory_store.py",
+    "schemas.py",
+    "dockerfile",
+    "requirements.txt",
+    "docker-compose.yml",
+    "server.ts",
+    "package.json",
+    ".env",
+    ".env.local",
+    ".gitignore",
 }
 
 ALLOWED_MUTATION_PREFIXES = (
     "tools/learned/",
     "strategies/",
+    "sandbox_probe.py",
     "ra_one_core/tools/learned/",
     "ra_one_core/strategies/",
     "ra_one_core/sandbox_probe.py",
 )
+
+NEW_FILE_MARKER = "__RAONE_NEW_FILE_MARKER__"
+MAX_LEDGER_RECORDS = 100
+
+
+class LedgerCorruptError(RuntimeError):
+    """Raised when the mutation ledger JSON is corrupt and quarantined."""
+
+
+def _sha256_text(content: str) -> str:
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+
+def _is_within_allowed_prefixes(rel_lower: str) -> bool:
+    for prefix in ALLOWED_MUTATION_PREFIXES:
+        p = prefix.lower()
+        if p.endswith("/"):
+            if rel_lower.startswith(p) and len(rel_lower) > len(p):
+                return True
+        elif rel_lower == p:
+            return True
+    return False
 
 
 @dataclass
@@ -50,59 +117,214 @@ class MutationRecord:
     status: str  # "staged" | "applied" | "rolled_back" | "blocked" | "failed"
     report: str
     proposed_code: str = ""
+    code_sha256: str = ""
+    base_sha256: str = ""
+    critic_approved: bool = False
+    approval_sig: str = ""
     created_at: float = field(default_factory=time.time)
 
 
 class MutationEngine:
-    """Atomic 5-step reversible self-mutation engine with immutable kernel locks."""
+    """Atomic 5-step reversible self-mutation engine with strict allowlist & kernel locks."""
 
     def __init__(
         self,
         base_dir: str = ".",
         snapshots_dir: str = ".raone_snapshots",
         ledger_path: str = ".raone_snapshots/mutations_ledger.json",
+        approval_secret: Optional[bytes] = None,
     ) -> None:
-        self.base_dir = os.path.abspath(base_dir)
-        self.snapshots_dir = os.path.abspath(os.path.join(self.base_dir, snapshots_dir))
-        self.ledger_path = os.path.abspath(os.path.join(self.base_dir, ledger_path))
+        self.base_dir = os.path.realpath(os.path.abspath(base_dir))
+        self.snapshots_dir = os.path.realpath(os.path.join(self.base_dir, snapshots_dir))
+        self.ledger_path = os.path.realpath(os.path.join(self.base_dir, ledger_path))
+        self._lock_file_path = os.path.join(self.snapshots_dir, "mutations_ledger.lock")
+        self._thread_lock = threading.Lock()
+        if approval_secret is not None:
+            self._approval_secret = approval_secret
+        else:
+            env_secret = os.getenv("RA_ONE_API_TOKEN", "").strip()
+            self._approval_secret = (
+                hashlib.sha256(f"raone-mutation-approval:{env_secret}".encode("utf-8")).digest()
+                if env_secret
+                else secrets.token_bytes(32)
+            )
+
+    @contextmanager
+    def _ledger_lock(self) -> Iterator[None]:
+        os.makedirs(self.snapshots_dir, exist_ok=True)
+        with self._thread_lock:
+            with open(self._lock_file_path, "a+", encoding="utf-8") as lock_handle:
+                fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
 
     @staticmethod
-    def _normalize_rel(target_file: str) -> str:
-        return target_file.strip().replace("\\", "/").lstrip("./")
+    def _normalize_rel(target_file: str) -> tuple[bool, str, str]:
+        raw = (target_file or "").strip()
+        if not raw or "\x00" in raw:
+            return False, "", "Empty or malformed path rejected."
+
+        slashed = raw.replace("\\", "/")
+        if slashed.startswith("/") or re.match(r"^[A-Za-z]:", slashed):
+            return False, "", f"Absolute path '{raw}' is prohibited."
+
+        # Strip explicit leading './' segments without corrupting dotfiles like '.env'
+        trimmed = re.sub(r"^(?:\./)+", "", slashed)
+        raw_parts = [p for p in trimmed.split("/") if p]
+        if any(p == ".." for p in raw_parts):
+            return False, "", f"Path traversal ('..') detected in '{raw}'."
+
+        normed = posixpath.normpath(trimmed)
+        if normed in ("", ".", "..") or normed.startswith("../") or normed.startswith("/"):
+            return False, "", f"Path escapes workspace root: '{raw}'."
+
+        return True, normed, ""
+
+    def _resolve_contained_path(self, rel: str) -> tuple[bool, str, str]:
+        target_joined = os.path.join(self.base_dir, rel)
+        target_real = os.path.realpath(target_joined)
+        try:
+            common = os.path.commonpath([self.base_dir, target_real])
+        except ValueError:
+            return False, "", f"CONTAINMENT FAULT: Path '{rel}' outside workspace root."
+
+        if common != self.base_dir or target_real == self.base_dir:
+            return False, "", f"CONTAINMENT FAULT: Path '{rel}' escapes workspace root."
+
+        resolved_rel = os.path.relpath(target_real, self.base_dir).replace("\\", "/")
+        return True, target_real, resolved_rel
 
     def is_locked_file(self, target_file: str) -> tuple[bool, str]:
-        rel = self._normalize_rel(target_file)
-        base_name = os.path.basename(rel)
-        if (
-            rel in IMMUTABLE_KERNEL_FILES
-            or base_name in {"mutation_engine.py", "sandbox.py", ".env", ".env.local"}
-            or ".raone_snapshots" in rel
-        ):
-            return True, f"IMMUTABLE KERNEL LOCK: Modifications to '{rel}' are strictly prohibited."
+        ok, rel, err = self._normalize_rel(target_file)
+        if not ok:
+            return True, f"IMMUTABLE KERNEL LOCK: {err}"
 
-        abs_target = os.path.abspath(os.path.join(self.base_dir, rel))
-        if not abs_target.startswith(self.base_dir + os.sep):
-            return True, f"CONTAINMENT FAULT: Path '{rel}' escapes workspace root."
+        contained, _real_abs, resolved_rel = self._resolve_contained_path(rel)
+        if not contained:
+            return True, resolved_rel
+
+        candidates_to_check = {rel.lower(), resolved_rel.lower()}
+        for cand in candidates_to_check:
+            base_name = posixpath.basename(cand)
+            if (
+                cand in IMMUTABLE_KERNEL_FILES
+                or base_name in IMMUTABLE_BASENAMES
+                or ".raone_snapshots" in cand.split("/")
+                or ".git" in cand.split("/")
+                or cand.startswith("server/")
+            ):
+                return True, f"IMMUTABLE KERNEL LOCK: Modifications to '{rel}' are strictly prohibited."
+
+        # Allowlist enforcement: BOTH logical normalized path and symlink-resolved relative path must match
+        for cand in candidates_to_check:
+            if not _is_within_allowed_prefixes(cand):
+                return (
+                    True,
+                    f"ALLOWLIST POLICY LOCK: '{rel}' is outside allowed mutation prefixes ({', '.join(ALLOWED_MUTATION_PREFIXES)}).",
+                )
+
+        # Explicitly reject overwriting learned tool registry metadata via raw mutation
+        if rel.lower().endswith("/registry.json") or resolved_rel.lower().endswith("/registry.json"):
+            return True, "ALLOWLIST POLICY LOCK: Direct mutation of tool registry.json is prohibited."
 
         return False, ""
 
     def is_live_mutations_enabled(self) -> bool:
         return os.getenv("ALLOW_LIVE_MUTATIONS", "false").strip().lower() == "true"
 
-    def _load_ledger(self) -> list[dict[str, Any]]:
+    def _sign_approval(self, mutation_id: str, code_sha256: str) -> str:
+        msg = f"{mutation_id}:{code_sha256}".encode("utf-8")
+        return hmac.new(self._approval_secret, msg, hashlib.sha256).hexdigest()
+
+    def _verify_approval(self, rec: dict[str, Any]) -> bool:
+        if rec.get("critic_approved") is not True:
+            return False
+        mut_id = str(rec.get("mutation_id", ""))
+        code_sha = str(rec.get("code_sha256", ""))
+        proposed = str(rec.get("proposed_code", ""))
+        sig = str(rec.get("approval_sig", ""))
+        if not mut_id or not code_sha or not sig:
+            return False
+        if not hmac.compare_digest(_sha256_text(proposed), code_sha):
+            return False
+        expected_sig = self._sign_approval(mut_id, code_sha)
+        return hmac.compare_digest(sig, expected_sig)
+
+    @staticmethod
+    def _atomic_write_text(dest_path: str, content: str) -> None:
+        parent = os.path.dirname(os.path.abspath(dest_path))
+        os.makedirs(parent, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(prefix=".tmp_raone_", dir=parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(content)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, dest_path)
+        except Exception:
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+            raise
+
+    def _read_ledger_unlocked(self) -> list[dict[str, Any]]:
         if not os.path.exists(self.ledger_path):
             return []
         try:
             with open(self.ledger_path, "r", encoding="utf-8") as handle:
                 data = json.load(handle)
-                return data if isinstance(data, list) else []
-        except Exception:
-            return []
+        except Exception as exc:
+            quarantine = f"{self.ledger_path}.corrupt.{int(time.time() * 1000)}"
+            try:
+                os.replace(self.ledger_path, quarantine)
+            except OSError:
+                quarantine = self.ledger_path
+            raise LedgerCorruptError(f"Mutation ledger corrupted; quarantined to '{quarantine}': {exc}") from exc
+
+        if not isinstance(data, list):
+            quarantine = f"{self.ledger_path}.corrupt.{int(time.time() * 1000)}"
+            try:
+                os.replace(self.ledger_path, quarantine)
+            except OSError:
+                quarantine = self.ledger_path
+            raise LedgerCorruptError(f"Mutation ledger invalid root type; quarantined to '{quarantine}'.")
+        return data
+
+    def _save_ledger_unlocked(self, records: list[dict[str, Any]]) -> None:
+        os.makedirs(self.snapshots_dir, exist_ok=True)
+        kept = records[-MAX_LEDGER_RECORDS:]
+        dropped = records[:-MAX_LEDGER_RECORDS] if len(records) > MAX_LEDGER_RECORDS else []
+
+        kept_snaps = {
+            os.path.realpath(str(s))
+            for r in kept
+            for s in (r.get("snapshot_path"), r.get("apply_snapshot_path"))
+            if s
+        }
+        for old_rec in dropped:
+            for key in ("snapshot_path", "apply_snapshot_path"):
+                snap = old_rec.get(key)
+                if snap:
+                    real_snap = os.path.realpath(str(snap))
+                    if real_snap not in kept_snaps and os.path.exists(real_snap):
+                        try:
+                            os.remove(real_snap)
+                        except OSError:
+                            pass
+
+        self._atomic_write_text(self.ledger_path, json.dumps(kept, indent=2))
+
+    def _load_ledger(self) -> list[dict[str, Any]]:
+        with self._ledger_lock():
+            return self._read_ledger_unlocked()
 
     def _save_ledger(self, records: list[dict[str, Any]]) -> None:
-        os.makedirs(self.snapshots_dir, exist_ok=True)
-        with open(self.ledger_path, "w", encoding="utf-8") as handle:
-            json.dump(records[-100:], handle, indent=2)
+        with self._ledger_lock():
+            self._save_ledger_unlocked(records)
 
     def snapshots_count(self) -> int:
         if not os.path.exists(self.snapshots_dir):
@@ -110,65 +332,84 @@ class MutationEngine:
         return sum(1 for f in os.listdir(self.snapshots_dir) if f.endswith(".bak"))
 
     @staticmethod
-    def _check_python_syntax(code: str, target_file: str) -> tuple[bool, str]:
+    def _check_python_syntax(code: str, _target_file: str = "") -> tuple[bool, str]:
         try:
             ast.parse(code)
         except SyntaxError as exc:
             return False, f"SyntaxError at line {exc.lineno}: {exc.msg}"
 
-        # Reject Python <3.12 f-string expressions containing backslashes
+        # Guard Python <3.12 compatibility against backslashes inside f-string expression parts
         for match in re.finditer(r'(?:f|fr|rf)["\']{1,3}([\s\S]*?)["\']{1,3}', code):
             for expr in re.findall(r"\{([^{}]+)\}", match.group(1)):
                 if "\\" in expr:
                     return False, "SyntaxError (Python <3.12): backslash detected inside f-string expression."
 
-        if target_file.endswith(".py"):
-            return True, ""
         return True, ""
 
     def create_snapshot(self, target_file: str) -> Optional[str]:
-        rel = self._normalize_rel(target_file)
-        abs_target = os.path.abspath(os.path.join(self.base_dir, rel))
-        if not abs_target.startswith(self.base_dir + os.sep):
+        ok, rel, _ = self._normalize_rel(target_file)
+        if not ok:
             return None
+        contained, real_target, _ = self._resolve_contained_path(rel)
+        if not contained:
+            return None
+
         os.makedirs(self.snapshots_dir, exist_ok=True)
         sanitized = re.sub(r"[^a-zA-Z0-9._-]", "_", rel)
         ts = int(time.time() * 1000)
-        snap_path = os.path.join(self.snapshots_dir, f"{sanitized}.{ts}.bak")
-        if os.path.exists(abs_target):
-            with open(abs_target, "r", encoding="utf-8") as src:
+        nonce = secrets.token_hex(4)
+        snap_path = os.path.join(self.snapshots_dir, f"{sanitized}.{ts}.{nonce}.bak")
+        if os.path.exists(real_target):
+            with open(real_target, "r", encoding="utf-8") as src:
                 original = src.read()
         else:
-            original = "__RAONE_NEW_FILE_MARKER__"
-        with open(snap_path, "w", encoding="utf-8") as dst:
-            dst.write(original)
+            original = NEW_FILE_MARKER
+        self._atomic_write_text(snap_path, original)
         return snap_path
 
-    def stage_and_verify(
-        self,
-        target_file: str,
-        new_code: str,
-        test_code: str = "",
-    ) -> dict[str, Any]:
-        """Steps 1-4: Lock check, snapshot, shadow diff, AST/py_compile syntax check, sandbox verification."""
-        rel = self._normalize_rel(target_file)
-        locked, lock_reason = self.is_locked_file(rel)
+    def _reload_modules_for_rel(self, rel: str) -> str:
+        if not rel.endswith(".py"):
+            return ""
+        module_candidates = []
+        full_mod = rel[:-3].replace("/", ".")
+        module_candidates.append(full_mod)
+        if rel.startswith("ra_one_core/"):
+            short_mod = rel[len("ra_one_core/") : -3].replace("/", ".")
+            module_candidates.append(short_mod)
+        else:
+            module_candidates.append(f"ra_one_core.{full_mod}")
+
+        importlib.invalidate_caches()
+        for mod_name in module_candidates:
+            mod = sys.modules.get(mod_name)
+            if mod is not None:
+                try:
+                    importlib.reload(mod)
+                except Exception as exc:
+                    return f"{mod_name}: {exc}"
+        return ""
+
+    def _prepare_stage(self, target_file: str, new_code: str) -> dict[str, Any]:
+        locked, lock_reason = self.is_locked_file(target_file)
         if locked:
             return {
-                "passed": False,
+                "ok": False,
                 "blocked": True,
-                "mutation_id": "",
+                "rel": target_file,
                 "header": "-- MUTATION BLOCKED --",
                 "diff": "",
-                "snapshot_path": None,
                 "report": lock_reason,
             }
 
-        abs_target = os.path.abspath(os.path.join(self.base_dir, rel))
+        _, rel, _ = self._normalize_rel(target_file)
+        _, real_target, _ = self._resolve_contained_path(rel)
+
+        existing_text = NEW_FILE_MARKER
         existing_lines: list[str] = []
-        if os.path.exists(abs_target):
-            with open(abs_target, "r", encoding="utf-8") as handle:
-                existing_lines = handle.read().splitlines(keepends=True)
+        if os.path.exists(real_target):
+            with open(real_target, "r", encoding="utf-8") as handle:
+                existing_text = handle.read()
+                existing_lines = existing_text.splitlines(keepends=True)
 
         proposed_lines = new_code.splitlines(keepends=True)
         diff_text = "".join(
@@ -181,29 +422,22 @@ class MutationEngine:
         )
         header = f"-- MUTATION PIPELINE FOR {rel} --"
 
-        # Step 1: Backup snapshot before touching anything (removed if validation fails)
-        snapshot_path = self.create_snapshot(rel)
-
-        # Step 2 & 3: Shadow write + AST / py_compile verification
         if rel.endswith(".py"):
             syntax_ok, syntax_err = self._check_python_syntax(new_code, rel)
             if not syntax_ok:
-                if snapshot_path and os.path.exists(snapshot_path):
-                    os.remove(snapshot_path)
                 return {
-                    "passed": False,
+                    "ok": False,
                     "blocked": False,
-                    "mutation_id": "",
+                    "rel": rel,
                     "header": header,
                     "diff": diff_text,
-                    "snapshot_path": None,
                     "report": f"SIMULATION FAILED: {syntax_err}",
                 }
 
-            os.makedirs(os.path.dirname(abs_target), exist_ok=True)
-            shadow_path = os.path.join(os.path.dirname(abs_target), f".shadow_{os.path.basename(abs_target)}")
+            os.makedirs(self.snapshots_dir, exist_ok=True)
+            fd, shadow_path = tempfile.mkstemp(prefix=".shadow_", suffix=".py", dir=self.snapshots_dir)
             try:
-                with open(shadow_path, "w", encoding="utf-8") as handle:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
                     handle.write(new_code)
                 check = subprocess.run(
                     [sys.executable, "-m", "py_compile", shadow_path],
@@ -212,116 +446,293 @@ class MutationEngine:
                     timeout=5,
                 )
                 if check.returncode != 0:
-                    if snapshot_path and os.path.exists(snapshot_path):
-                        os.remove(snapshot_path)
                     return {
-                        "passed": False,
+                        "ok": False,
                         "blocked": False,
-                        "mutation_id": "",
+                        "rel": rel,
                         "header": header,
                         "diff": diff_text,
-                        "snapshot_path": None,
                         "report": f"SIMULATION FAILED:\n{check.stderr}",
                     }
             finally:
                 if os.path.exists(shadow_path):
                     os.remove(shadow_path)
 
-            # Step 4: Isolated sandbox execution of candidate code (+ optional verification tests)
-            combined_test = new_code if not test_code.strip() else f"{new_code}\n\n{test_code}"
-            sb_res = run_python_sandbox(combined_test, timeout_seconds=10)
-            if not sb_res.success:
-                if snapshot_path and os.path.exists(snapshot_path):
-                    os.remove(snapshot_path)
-                return {
-                    "passed": False,
-                    "blocked": False,
-                    "mutation_id": "",
-                    "header": header,
-                    "diff": diff_text,
-                    "snapshot_path": None,
-                    "report": f"SANDBOX VERIFICATION FAILED (exit {sb_res.exit_code}):\n{sb_res.traceback_text}",
-                }
+        return {
+            "ok": True,
+            "rel": rel,
+            "real_target": real_target,
+            "header": header,
+            "diff": diff_text or new_code,
+            "base_sha256": _sha256_text(existing_text),
+        }
 
-        mutation_id = f"mut_{int(time.time() * 1000)}"
-        ledger = self._load_ledger()
-        ledger.append(
-            {
-                "mutation_id": mutation_id,
-                "target_file": rel,
-                "diff": diff_text or new_code,
-                "snapshot_path": snapshot_path,
-                "proposed_code": new_code,
-                "status": "staged",
-                "created_at": time.time(),
+    def _finalize_stage(
+        self,
+        rel: str,
+        header: str,
+        diff_text: str,
+        new_code: str,
+        base_sha256: str,
+        sandbox_ok: bool,
+        exit_code: int,
+        traceback_text: str,
+    ) -> dict[str, Any]:
+        snapshot_path = self.create_snapshot(rel)
+        if not sandbox_ok:
+            if snapshot_path and os.path.exists(snapshot_path):
+                os.remove(snapshot_path)
+            return {
+                "passed": False,
+                "blocked": False,
+                "mutation_id": "",
+                "header": header,
+                "diff": diff_text,
+                "snapshot_path": None,
+                "report": f"SANDBOX VERIFICATION FAILED (exit {exit_code}):\n{traceback_text}",
             }
-        )
-        self._save_ledger(ledger)
+
+        mutation_id = f"mut_{int(time.time() * 1000)}_{secrets.token_hex(3)}"
+        code_sha256 = _sha256_text(new_code)
+        with self._ledger_lock():
+            ledger = self._read_ledger_unlocked()
+            ledger.append(
+                {
+                    "mutation_id": mutation_id,
+                    "target_file": rel,
+                    "diff": diff_text,
+                    "snapshot_path": snapshot_path,
+                    "apply_snapshot_path": None,
+                    "proposed_code": new_code,
+                    "code_sha256": code_sha256,
+                    "base_sha256": base_sha256,
+                    "critic_approved": False,
+                    "approval_sig": "",
+                    "status": "staged",
+                    "created_at": time.time(),
+                }
+            )
+            self._save_ledger_unlocked(ledger)
 
         return {
             "passed": True,
             "blocked": False,
             "mutation_id": mutation_id,
+            "code_sha256": code_sha256,
             "header": header,
-            "diff": diff_text or new_code,
+            "diff": diff_text,
             "snapshot_path": snapshot_path,
             "report": f"STAGED VERIFICATION PASSED ({mutation_id}) for {rel}.",
         }
 
-    def apply_mutation(self, mutation_id: str, critic_approved: bool = True) -> dict[str, Any]:
-        """Step 5: Atomic swap + importlib.reload + auto-rollback on post-swap fault."""
+    def stage_and_verify(
+        self,
+        target_file: str,
+        new_code: str,
+        test_code: str = "",
+    ) -> dict[str, Any]:
+        """Steps 1-4 (sync): Lock check, AST/py_compile shadow check, isolated sandbox run, stage record."""
+        prep = self._prepare_stage(target_file, new_code)
+        if not prep.get("ok"):
+            return {
+                "passed": False,
+                "blocked": bool(prep.get("blocked")),
+                "mutation_id": "",
+                "header": str(prep["header"]),
+                "diff": str(prep["diff"]),
+                "snapshot_path": None,
+                "report": str(prep["report"]),
+            }
+
+        rel = str(prep["rel"])
+        if rel.endswith(".py"):
+            combined_test = new_code if not test_code.strip() else f"{new_code}\n\n{test_code}"
+            sb_res = run_python_sandbox(combined_test, timeout_seconds=10)
+            return self._finalize_stage(
+                rel=rel,
+                header=str(prep["header"]),
+                diff_text=str(prep["diff"]),
+                new_code=new_code,
+                base_sha256=str(prep["base_sha256"]),
+                sandbox_ok=sb_res.success,
+                exit_code=sb_res.exit_code,
+                traceback_text=sb_res.traceback_text,
+            )
+
+        return self._finalize_stage(
+            rel=rel,
+            header=str(prep["header"]),
+            diff_text=str(prep["diff"]),
+            new_code=new_code,
+            base_sha256=str(prep["base_sha256"]),
+            sandbox_ok=True,
+            exit_code=0,
+            traceback_text="",
+        )
+
+    async def stage_and_verify_async(
+        self,
+        target_file: str,
+        new_code: str,
+        test_code: str = "",
+    ) -> dict[str, Any]:
+        """Async non-blocking version of stage_and_verify for event-loop callers."""
+        prep = await asyncio.to_thread(self._prepare_stage, target_file, new_code)
+        if not prep.get("ok"):
+            return {
+                "passed": False,
+                "blocked": bool(prep.get("blocked")),
+                "mutation_id": "",
+                "header": str(prep["header"]),
+                "diff": str(prep["diff"]),
+                "snapshot_path": None,
+                "report": str(prep["report"]),
+            }
+
+        rel = str(prep["rel"])
+        if rel.endswith(".py"):
+            combined_test = new_code if not test_code.strip() else f"{new_code}\n\n{test_code}"
+            sb_res = await run_python_sandbox_async(combined_test, timeout_seconds=10)
+            return await asyncio.to_thread(
+                self._finalize_stage,
+                rel,
+                str(prep["header"]),
+                str(prep["diff"]),
+                new_code,
+                str(prep["base_sha256"]),
+                sb_res.success,
+                sb_res.exit_code,
+                sb_res.traceback_text,
+            )
+
+        return await asyncio.to_thread(
+            self._finalize_stage,
+            rel,
+            str(prep["header"]),
+            str(prep["diff"]),
+            new_code,
+            str(prep["base_sha256"]),
+            True,
+            0,
+            "",
+        )
+
+    def record_critic_approval(
+        self,
+        mutation_id: str,
+        expected_code_sha256: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Cryptographically bind Adversarial Critic approval to a staged mutation + code sha256."""
+        with self._ledger_lock():
+            ledger = self._read_ledger_unlocked()
+            rec = next((r for r in ledger if r.get("mutation_id") == mutation_id), None)
+            if not rec:
+                return {"ok": False, "error": f"Mutation '{mutation_id}' not found."}
+            if rec.get("status") != "staged":
+                return {"ok": False, "error": f"Mutation '{mutation_id}' is '{rec.get('status')}', expected 'staged'."}
+
+            proposed = str(rec.get("proposed_code", ""))
+            actual_sha = _sha256_text(proposed)
+            stored_sha = str(rec.get("code_sha256", "") or actual_sha)
+            if not hmac.compare_digest(actual_sha, stored_sha):
+                return {"ok": False, "error": "Staged code hash mismatch; approval denied."}
+            if expected_code_sha256 and not hmac.compare_digest(actual_sha, expected_code_sha256):
+                return {"ok": False, "error": "Expected code_sha256 does not match staged code."}
+
+            rec["code_sha256"] = actual_sha
+            rec["critic_approved"] = True
+            rec["approval_sig"] = self._sign_approval(mutation_id, actual_sha)
+            self._save_ledger_unlocked(ledger)
+            return {"ok": True, "mutation_id": mutation_id, "code_sha256": actual_sha}
+
+    def apply_mutation(
+        self,
+        mutation_id: str,
+        critic_approved: bool = False,
+        expected_code_sha256: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Step 5: Verify critic approval + hash binding, take fresh apply-time snapshot, atomic swap + reload."""
         if not critic_approved:
             return {"ok": False, "error": "Critic approval required before applying mutation."}
 
-        ledger = self._load_ledger()
-        target_rec = next((r for r in ledger if r.get("mutation_id") == mutation_id), None)
-        if not target_rec:
-            return {"ok": False, "error": f"Mutation '{mutation_id}' not found."}
-
-        rel = str(target_rec["target_file"])
-        locked, reason = self.is_locked_file(rel)
-        if locked:
-            return {"ok": False, "error": reason}
-
-        abs_target = os.path.abspath(os.path.join(self.base_dir, rel))
-        os.makedirs(os.path.dirname(abs_target), exist_ok=True)
-        tmp_path = abs_target + f".tmp_{os.getpid()}"
-        proposed_code = str(target_rec.get("proposed_code", ""))
-        snap_path = target_rec.get("snapshot_path")
-
-        with open(tmp_path, "w", encoding="utf-8") as handle:
-            handle.write(proposed_code)
-        os.replace(tmp_path, abs_target)
-
-        # Post-swap import / compile verification
-        if rel.endswith(".py"):
-            verify = subprocess.run(
-                [sys.executable, "-m", "py_compile", abs_target],
-                capture_output=True,
-                text=True,
-                timeout=5,
-            )
-            mod_name = rel[:-3].replace("/", ".")
-            reload_err = ""
-            if mod_name in sys.modules:
-                try:
-                    importlib.reload(sys.modules[mod_name])
-                except Exception as exc:
-                    reload_err = str(exc)
-
-            if verify.returncode != 0 or reload_err:
-                self._restore_from_snapshot(abs_target, snap_path)
-                target_rec["status"] = "rolled_back"
-                self._save_ledger(ledger)
+        with self._ledger_lock():
+            ledger = self._read_ledger_unlocked()
+            target_rec = next((r for r in ledger if r.get("mutation_id") == mutation_id), None)
+            if not target_rec:
+                return {"ok": False, "error": f"Mutation '{mutation_id}' not found."}
+            if target_rec.get("status") != "staged":
                 return {
                     "ok": False,
-                    "rolled_back": True,
-                    "error": f"Post-swap fault triggered automatic rollback: {verify.stderr or reload_err}",
+                    "error": f"Mutation '{mutation_id}' cannot be applied from state '{target_rec.get('status')}'.",
+                }
+            if not self._verify_approval(target_rec):
+                return {
+                    "ok": False,
+                    "error": "Staged mutation lacks valid cryptographic Critic approval or failed sha256 verification.",
                 }
 
-        target_rec["status"] = "applied"
-        self._save_ledger(ledger)
-        return {"ok": True, "mutation_id": mutation_id, "target_file": rel, "status": "applied"}
+            proposed_code = str(target_rec.get("proposed_code", ""))
+            code_sha = _sha256_text(proposed_code)
+            if expected_code_sha256 and not hmac.compare_digest(code_sha, expected_code_sha256):
+                return {"ok": False, "error": "Expected code_sha256 mismatch at apply time."}
+
+            rel = str(target_rec.get("target_file", ""))
+            locked, reason = self.is_locked_file(rel)
+            if locked:
+                return {"ok": False, "error": reason}
+
+            contained, real_target, _ = self._resolve_contained_path(rel)
+            if not contained:
+                return {"ok": False, "error": real_target}
+
+            # Verify target didn't drift underneath staged snapshot, or detect external change
+            current_disk = NEW_FILE_MARKER
+            if os.path.exists(real_target):
+                with open(real_target, "r", encoding="utf-8") as handle:
+                    current_disk = handle.read()
+            base_sha = str(target_rec.get("base_sha256", ""))
+            if base_sha and not hmac.compare_digest(_sha256_text(current_disk), base_sha):
+                return {
+                    "ok": False,
+                    "error": f"Target '{rel}' changed on disk since staging; re-stage required.",
+                }
+
+            # Capture fresh apply-time snapshot before atomic replacement
+            apply_snap_path = self.create_snapshot(rel)
+            target_rec["apply_snapshot_path"] = apply_snap_path
+
+            self._atomic_write_text(real_target, proposed_code)
+
+            if rel.endswith(".py"):
+                verify = subprocess.run(
+                    [sys.executable, "-m", "py_compile", real_target],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                reload_err = self._reload_modules_for_rel(rel) if verify.returncode == 0 else ""
+
+                if verify.returncode != 0 or reload_err:
+                    rollback_snap = apply_snap_path or target_rec.get("snapshot_path")
+                    self._restore_from_snapshot(real_target, rollback_snap)
+                    self._reload_modules_for_rel(rel)
+                    target_rec["status"] = "rolled_back"
+                    self._save_ledger_unlocked(ledger)
+                    return {
+                        "ok": False,
+                        "rolled_back": True,
+                        "error": f"Post-swap fault triggered automatic rollback: {verify.stderr or reload_err}",
+                    }
+
+            target_rec["status"] = "applied"
+            self._save_ledger_unlocked(ledger)
+            return {
+                "ok": True,
+                "mutation_id": mutation_id,
+                "target_file": rel,
+                "code_sha256": code_sha,
+                "status": "applied",
+            }
 
     @staticmethod
     def _restore_from_snapshot(abs_target: str, snap_path: Optional[str]) -> bool:
@@ -329,27 +740,62 @@ class MutationEngine:
             return False
         with open(snap_path, "r", encoding="utf-8") as src:
             content = src.read()
-        if content == "__RAONE_NEW_FILE_MARKER__":
+        if content == NEW_FILE_MARKER:
             if os.path.exists(abs_target):
                 os.remove(abs_target)
             return True
-        tmp_restore = abs_target + ".restore_tmp"
-        with open(tmp_restore, "w", encoding="utf-8") as dst:
-            dst.write(content)
-        os.replace(tmp_restore, abs_target)
+        MutationEngine._atomic_write_text(abs_target, content)
         return True
 
+    def rollback_mutation(self, mutation_id: str) -> dict[str, Any]:
+        with self._ledger_lock():
+            ledger = self._read_ledger_unlocked()
+            rec = next((r for r in ledger if r.get("mutation_id") == mutation_id), None)
+            if not rec:
+                return {"ok": False, "error": f"Mutation '{mutation_id}' not found."}
+            if rec.get("status") != "applied":
+                return {"ok": False, "error": f"Mutation '{mutation_id}' is '{rec.get('status')}', not 'applied'."}
+
+            rel = str(rec.get("target_file", ""))
+            ok, norm_rel, err = self._normalize_rel(rel)
+            if not ok:
+                return {"ok": False, "error": err}
+            contained, real_target, _ = self._resolve_contained_path(norm_rel)
+            if not contained:
+                return {"ok": False, "error": real_target}
+
+            snap_to_restore = rec.get("apply_snapshot_path") or rec.get("snapshot_path")
+            restored = self._restore_from_snapshot(real_target, snap_to_restore)
+            if not restored:
+                return {"ok": False, "error": "Snapshot missing for rollback."}
+
+            self._reload_modules_for_rel(norm_rel)
+            rec["status"] = "rolled_back"
+            self._save_ledger_unlocked(ledger)
+            return {"ok": True, "mutation_id": mutation_id, "target_file": norm_rel, "status": "rolled_back"}
+
     def rollback_latest(self) -> dict[str, Any]:
-        ledger = self._load_ledger()
-        for rec in reversed(ledger):
-            if rec.get("status") == "applied" and rec.get("snapshot_path"):
-                rel = str(rec["target_file"])
-                abs_target = os.path.abspath(os.path.join(self.base_dir, rel))
-                if not abs_target.startswith(self.base_dir + os.sep):
-                    return {"ok": False, "error": "Snapshot target escapes containment."}
-                restored = self._restore_from_snapshot(abs_target, rec.get("snapshot_path"))
-                if restored:
-                    rec["status"] = "rolled_back"
-                    self._save_ledger(ledger)
-                    return {"ok": True, "mutation_id": rec["mutation_id"], "target_file": rel, "status": "rolled_back"}
+        with self._ledger_lock():
+            ledger = self._read_ledger_unlocked()
+            for rec in reversed(ledger):
+                if rec.get("status") == "applied":
+                    rel = str(rec.get("target_file", ""))
+                    ok, norm_rel, err = self._normalize_rel(rel)
+                    if not ok:
+                        return {"ok": False, "error": err}
+                    contained, real_target, _ = self._resolve_contained_path(norm_rel)
+                    if not contained:
+                        return {"ok": False, "error": real_target}
+                    snap_to_restore = rec.get("apply_snapshot_path") or rec.get("snapshot_path")
+                    restored = self._restore_from_snapshot(real_target, snap_to_restore)
+                    if restored:
+                        self._reload_modules_for_rel(norm_rel)
+                        rec["status"] = "rolled_back"
+                        self._save_ledger_unlocked(ledger)
+                        return {
+                            "ok": True,
+                            "mutation_id": rec["mutation_id"],
+                            "target_file": norm_rel,
+                            "status": "rolled_back",
+                        }
         return {"ok": False, "error": "No applied mutation snapshot available to roll back."}

@@ -1,13 +1,14 @@
 import asyncio
+import email.utils
 import json
 import logging
 import os
+import random
 import re
-import socket
 import sqlite3
 import time
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Literal, Optional
 from urllib.parse import urlparse
 
@@ -21,6 +22,28 @@ logger = logging.getLogger("ra_one.hydra")
 
 TelemetryCallback = Callable[[str, str], Awaitable[None]]
 RoutingRole = Literal["actor", "critic", "fast"]
+SensitivityLevel = Literal["standard", "secret"]
+
+
+class EmptyCompletionError(RuntimeError):
+    """Raised when a provider returns empty or safety-blocked output."""
+
+
+class TruncatedOutputError(RuntimeError):
+    """Raised when a provider truncates generation due to token limit."""
+
+
+class ProviderAuthError(RuntimeError):
+    """Raised on HTTP 401/403 authentication or authorization failure."""
+
+
+@dataclass
+class ProviderCapabilities:
+    supports_json_mode: bool = True
+    max_output_tokens: int = 8192
+    context_window: int = 128000
+    strip_think_tags: bool = False
+    allows_secrets: bool = True
 
 
 @dataclass
@@ -32,6 +55,18 @@ class ProviderConfig:
     endpoint: str
     kind: str  # "gemini" | "openai_compat" | "freellmapi"
     fallback_env_keys: tuple[str, ...] = ()
+    capabilities: ProviderCapabilities = field(default_factory=ProviderCapabilities)
+
+
+@dataclass
+class ProviderState:
+    cooldown_until: float = 0.0
+    fail_streak: int = 0
+    ewma_latency_ms: float = 0.0
+    remaining_requests: Optional[int] = None
+    disabled_reason: Optional[str] = None
+    last_error: Optional[str] = None
+    last_latency_ms: Optional[float] = None
 
 
 class LowBandwidthRelayTransport(ABC):
@@ -50,11 +85,14 @@ class DefaultNullRelay(LowBandwidthRelayTransport):
 class OfflineTaskQueue:
     """Tier 3 persistent SQLite queue recording tasks when all inference tiers are unreachable."""
 
-    def __init__(self, db_path: str = "ra_one_offline_queue.db") -> None:
+    def __init__(self, db_path: str = "data/ra_one_offline_queue.db") -> None:
         self.db_path = db_path
         self._init_db()
 
     def _init_db(self) -> None:
+        parent = os.path.dirname(os.path.abspath(self.db_path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
         with sqlite3.connect(self.db_path) as conn:
             conn.execute(
                 """
@@ -63,16 +101,20 @@ class OfflineTaskQueue:
                     task TEXT NOT NULL,
                     reason TEXT NOT NULL,
                     created_at REAL NOT NULL,
-                    status TEXT NOT NULL DEFAULT 'queued'
+                    status TEXT NOT NULL DEFAULT 'queued',
+                    attempts INTEGER NOT NULL DEFAULT 0
                 )
                 """
             )
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(offline_tasks)").fetchall()}
+            if "attempts" not in cols:
+                conn.execute("ALTER TABLE offline_tasks ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
             conn.commit()
 
     def enqueue(self, task: str, reason: str) -> int:
         with sqlite3.connect(self.db_path) as conn:
             cur = conn.execute(
-                "INSERT INTO offline_tasks (task, reason, created_at, status) VALUES (?, ?, ?, 'queued')",
+                "INSERT INTO offline_tasks (task, reason, created_at, status, attempts) VALUES (?, ?, ?, 'queued', 0)",
                 (task, reason, time.time()),
             )
             conn.commit()
@@ -83,13 +125,27 @@ class OfflineTaskQueue:
             row = conn.execute("SELECT COUNT(*) FROM offline_tasks WHERE status = 'queued'").fetchone()
             return int(row[0]) if row else 0
 
-    def list_pending(self) -> list[dict[str, Any]]:
+    def list_pending(self, limit: int = 100) -> list[dict[str, Any]]:
         with sqlite3.connect(self.db_path) as conn:
             rows = conn.execute(
-                "SELECT id, task, reason, created_at, status FROM offline_tasks WHERE status = 'queued' ORDER BY id ASC"
+                """
+                SELECT id, task, reason, created_at, status, attempts
+                FROM offline_tasks
+                WHERE status = 'queued'
+                ORDER BY id ASC
+                LIMIT ?
+                """,
+                (limit,),
             ).fetchall()
             return [
-                {"id": r[0], "task": r[1], "reason": r[2], "created_at": r[3], "status": r[4]}
+                {
+                    "id": r[0],
+                    "task": r[1],
+                    "reason": r[2],
+                    "created_at": r[3],
+                    "status": r[4],
+                    "attempts": r[5],
+                }
                 for r in rows
             ]
 
@@ -97,6 +153,18 @@ class OfflineTaskQueue:
         with sqlite3.connect(self.db_path) as conn:
             conn.execute("UPDATE offline_tasks SET status = 'flushed' WHERE id = ?", (task_id,))
             conn.commit()
+
+    def record_attempt(self, task_id: int, error_reason: str, max_attempts: int = 3) -> str:
+        with sqlite3.connect(self.db_path) as conn:
+            row = conn.execute("SELECT attempts FROM offline_tasks WHERE id = ?", (task_id,)).fetchone()
+            next_attempts = (int(row[0]) if row else 0) + 1
+            next_status = "dead_letter" if next_attempts >= max(1, max_attempts) else "queued"
+            conn.execute(
+                "UPDATE offline_tasks SET attempts = ?, reason = ?, status = ? WHERE id = ?",
+                (next_attempts, error_reason[:400], next_status, task_id),
+            )
+            conn.commit()
+            return next_status
 
 
 @dataclass
@@ -142,32 +210,113 @@ def resolve_freellmapi_model(role: RoutingRole = "actor") -> str:
     return os.getenv("FREELLMAPI_MODEL_ACTOR", "").strip() or "auto:coding"
 
 
-class HydraRouter:
-    """Pillar 1 & 6: Resilient multi-provider router with automatic cascading failover and FreeLLMAPI overflow."""
+def strip_reasoning_think_tags(text: str) -> str:
+    cleaned = re.sub(r"<think>[\s\S]*?</think>", "", text, flags=re.IGNORECASE)
+    return cleaned.strip()
 
-    def __init__(self, relay: Optional[LowBandwidthRelayTransport] = None) -> None:
+
+def parse_retry_after_seconds(headers: httpx.Headers | dict[str, str]) -> Optional[float]:
+    raw = None
+    for k, v in headers.items():
+        if k.lower() == "retry-after":
+            raw = str(v).strip()
+            break
+    if not raw:
+        return None
+    try:
+        secs = float(raw)
+        if secs >= 0:
+            return min(300.0, secs)
+    except ValueError:
+        pass
+    try:
+        dt = email.utils.parsedate_to_datetime(raw)
+        delta = dt.timestamp() - time.time()
+        return max(0.0, min(300.0, delta))
+    except Exception:
+        return None
+
+
+def parse_remaining_requests(headers: httpx.Headers | dict[str, str]) -> Optional[int]:
+    for key in ("x-ratelimit-remaining-requests", "x-ratelimit-remaining", "x-rate-limit-remaining"):
+        for k, v in headers.items():
+            if k.lower() == key:
+                try:
+                    return max(0, int(str(v).strip()))
+                except ValueError:
+                    return None
+    return None
+
+
+class HydraRouter:
+    """Resilient multi-provider router with health scoring, cooldowns, circuit state, and failover."""
+
+    def __init__(
+        self,
+        relay: Optional[LowBandwidthRelayTransport] = None,
+        clock_fn: Optional[Callable[[], float]] = None,
+    ) -> None:
         self.relay = relay or DefaultNullRelay()
         self.queue = OfflineTaskQueue()
-        self.timeout = httpx.Timeout(25.0, connect=8.0)
-        self.freellmapi_timeout = httpx.Timeout(35.0, connect=8.0)
+        self._now_fn = clock_fn or time.monotonic
+        self.timeout_seconds = float(os.getenv("HYDRA_PROVIDER_TIMEOUT_SECONDS", "25"))
+        self.global_deadline_seconds = float(os.getenv("HYDRA_DEADLINE_SECONDS", "45"))
+        self.freellmapi_timeout_seconds = float(os.getenv("FREELLMAPI_TIMEOUT_SECONDS", "35"))
         self.freellmapi_cold_start_delay = 3.0
+        self.models_cache_ttl_seconds = 300.0
+
+        gemini_model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+        groq_model = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile").strip() or "llama-3.3-70b-versatile"
+        deepseek_model = os.getenv("DEEPSEEK_MODEL", "deepseek-chat").strip() or "deepseek-chat"
+        openrouter_model = os.getenv("OPENROUTER_MODEL", "meta-llama/llama-3.3-70b-instruct").strip() or "meta-llama/llama-3.3-70b-instruct"
+        local_model = os.getenv("LOCAL_LLM_MODEL", "llama3.2:3b").strip() or "llama3.2:3b"
+
         self.provider_configs = [
             ProviderConfig(
                 name="gemini",
                 tier="TIER_0",
-                model="gemini-4-hydrogen",
+                model=gemini_model,
                 env_key="GEMINI_API_KEY",
-                endpoint="https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent",
+                endpoint="https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
                 kind="gemini",
                 fallback_env_keys=("GOOGLE_API_KEY", "API_KEY"),
+                capabilities=ProviderCapabilities(
+                    supports_json_mode=True,
+                    max_output_tokens=8192,
+                    context_window=1000000,
+                    strip_think_tags=False,
+                    allows_secrets=True,
+                ),
             ),
             ProviderConfig(
                 name="groq",
                 tier="TIER_0",
-                model="llama-3.3-70b-versatile",
+                model=groq_model,
                 env_key="GROQ_API_KEY",
                 endpoint="https://api.groq.com/openai/v1/chat/completions",
                 kind="openai_compat",
+                capabilities=ProviderCapabilities(
+                    supports_json_mode=True,
+                    max_output_tokens=8192,
+                    context_window=128000,
+                    strip_think_tags=True,
+                    allows_secrets=True,
+                ),
+            ),
+            ProviderConfig(
+                name="deepseek",
+                tier="TIER_0",
+                model=deepseek_model,
+                env_key="DEEPSEEK_API_KEY",
+                endpoint="https://api.deepseek.com/v1/chat/completions",
+                kind="openai_compat",
+                capabilities=ProviderCapabilities(
+                    supports_json_mode=True,
+                    max_output_tokens=8192,
+                    context_window=128000,
+                    strip_think_tags=True,
+                    allows_secrets=True,
+                ),
             ),
             ProviderConfig(
                 name="freellmapi",
@@ -176,36 +325,48 @@ class HydraRouter:
                 env_key="FREELLMAPI_API_KEY",
                 endpoint="",
                 kind="freellmapi",
-            ),
-            ProviderConfig(
-                name="deepseek",
-                tier="TIER_0",
-                model="deepseek-chat",
-                env_key="DEEPSEEK_API_KEY",
-                endpoint="https://api.deepseek.com/v1/chat/completions",
-                kind="openai_compat",
+                capabilities=ProviderCapabilities(
+                    supports_json_mode=False,
+                    max_output_tokens=4096,
+                    context_window=128000,
+                    strip_think_tags=True,
+                    allows_secrets=False,
+                ),
             ),
             ProviderConfig(
                 name="openrouter",
                 tier="TIER_0",
-                model="meta-llama/llama-3.3-70b-instruct",
+                model=openrouter_model,
                 env_key="OPENROUTER_API_KEY",
                 endpoint="https://openrouter.ai/api/v1/chat/completions",
                 kind="openai_compat",
+                capabilities=ProviderCapabilities(
+                    supports_json_mode=True,
+                    max_output_tokens=8192,
+                    context_window=128000,
+                    strip_think_tags=True,
+                    allows_secrets=True,
+                ),
             ),
             ProviderConfig(
                 name="local_slm",
                 tier="TIER_1",
-                model=os.getenv("LOCAL_LLM_MODEL", "llama3.2:3b"),
+                model=local_model,
                 env_key="LOCAL_LLM_URL",
                 endpoint=os.getenv("LOCAL_LLM_URL", "").strip(),
                 kind="openai_compat",
+                capabilities=ProviderCapabilities(
+                    supports_json_mode=False,
+                    max_output_tokens=4096,
+                    context_window=32768,
+                    strip_think_tags=True,
+                    allows_secrets=True,
+                ),
             ),
         ]
-        self.health_state: dict[str, dict[str, Any]] = {
-            cfg.name: {"healthy": self._is_configured(cfg), "last_error": None, "last_latency_ms": None}
-            for cfg in self.provider_configs
-        }
+
+        self.states: dict[str, ProviderState] = {cfg.name: ProviderState() for cfg in self.provider_configs}
+        self._discovered_models_cache: dict[str, tuple[float, list[str]]] = {}
         self.active_provider: Optional[str] = None
         self.active_tier: str = "TIER_0"
         self.last_routed_via: Optional[str] = None
@@ -214,9 +375,13 @@ class HydraRouter:
 
     def _resolve_secret(self, cfg: ProviderConfig) -> str:
         if cfg.kind == "freellmapi":
+            if os.getenv("FREELLMAPI_ENABLED", "false").strip().lower() != "true":
+                return ""
             base_url = normalize_freellmapi_base_url(os.getenv("FREELLMAPI_BASE_URL", ""))
             api_key = os.getenv("FREELLMAPI_API_KEY", "").strip()
             return api_key if (base_url and api_key) else ""
+        if cfg.name == "local_slm":
+            return os.getenv("LOCAL_LLM_URL", "").strip() or cfg.endpoint
         for key_name in (cfg.env_key, *cfg.fallback_env_keys):
             val = os.getenv(key_name, "").strip()
             if val:
@@ -226,19 +391,79 @@ class HydraRouter:
     def _is_configured(self, cfg: ProviderConfig) -> bool:
         return bool(self._resolve_secret(cfg))
 
-    def _ordered_configs(self, preferred_provider: Optional[str] = None) -> list[ProviderConfig]:
-        priority = os.getenv("FREELLMAPI_PRIORITY", "overflow").strip().lower()
-        base_order = list(self.provider_configs)
-        if priority == "primary":
-            free_cfgs = [c for c in base_order if c.name == "freellmapi"]
-            others = [c for c in base_order if c.name != "freellmapi"]
-            base_order = free_cfgs + others
+    def _default_model_for_cfg(self, cfg: ProviderConfig, role: RoutingRole = "actor") -> str:
+        if cfg.kind == "freellmapi":
+            return resolve_freellmapi_model(role)
+        if cfg.name == "gemini":
+            return os.getenv("GEMINI_MODEL", cfg.model).strip() or cfg.model
+        if cfg.name == "groq":
+            return os.getenv("GROQ_MODEL", cfg.model).strip() or cfg.model
+        if cfg.name == "deepseek":
+            return os.getenv("DEEPSEEK_MODEL", cfg.model).strip() or cfg.model
+        if cfg.name == "openrouter":
+            return os.getenv("OPENROUTER_MODEL", cfg.model).strip() or cfg.model
+        if cfg.name == "local_slm":
+            return os.getenv("LOCAL_LLM_MODEL", cfg.model).strip() or cfg.model
+        return cfg.model
 
-        if preferred_provider:
-            return [c for c in base_order if c.name == preferred_provider] + [
-                c for c in base_order if c.name != preferred_provider
-            ]
-        return base_order
+    def _score_provider(
+        self,
+        cfg: ProviderConfig,
+        role: RoutingRole,
+        preferred_provider: Optional[str],
+    ) -> tuple[int, int, int, int, int, float]:
+        state = self.states[cfg.name]
+        pref_rank = 0 if (preferred_provider and cfg.name == preferred_provider) else 1
+        priority = os.getenv("FREELLMAPI_PRIORITY", "overflow").strip().lower()
+
+        if cfg.tier == "TIER_0":
+            if cfg.kind == "freellmapi":
+                tier_rank = 0 if priority == "primary" else 2
+            else:
+                tier_rank = 1
+        else:
+            tier_rank = 3
+
+        quota_rank = 1 if (state.remaining_requests is not None and state.remaining_requests <= 0) else 0
+        streak_rank = state.fail_streak
+
+        role_rank = 1
+        if role == "critic" and cfg.name in ("deepseek", "gemini", "openrouter"):
+            role_rank = 0
+        elif role == "actor" and cfg.name in ("gemini", "groq", "deepseek"):
+            role_rank = 0
+        elif role == "fast" and cfg.name in ("groq", "gemini"):
+            role_rank = 0
+
+        latency_rank = state.ewma_latency_ms if state.ewma_latency_ms > 0 else 500.0
+        return (pref_rank, tier_rank, quota_rank, streak_rank, role_rank, latency_rank)
+
+    def candidates(
+        self,
+        role: RoutingRole = "actor",
+        exclude: tuple[str, ...] = (),
+        preferred_provider: Optional[str] = None,
+        allow_freellmapi: bool = True,
+    ) -> list[ProviderConfig]:
+        now = self._now_fn()
+        live: list[ProviderConfig] = []
+        excluded_set = set(exclude)
+
+        for cfg in self.provider_configs:
+            if cfg.name in excluded_set:
+                continue
+            if not allow_freellmapi and not cfg.capabilities.allows_secrets:
+                continue
+            if not self._is_configured(cfg):
+                continue
+            state = self.states[cfg.name]
+            if state.disabled_reason:
+                continue
+            if now < state.cooldown_until:
+                continue
+            live.append(cfg)
+
+        return sorted(live, key=lambda p: self._score_provider(p, role, preferred_provider))
 
     @staticmethod
     def _is_json_validate_error(msg: str) -> bool:
@@ -264,8 +489,129 @@ class HydraRouter:
             pass
         return False
 
+    def _record_success(self, provider_name: str, tier: str, latency_ms: float, remaining_reqs: Optional[int]) -> None:
+        st = self.states[provider_name]
+        st.fail_streak = 0
+        st.cooldown_until = 0.0
+        st.last_error = None
+        st.last_latency_ms = latency_ms
+        st.ewma_latency_ms = latency_ms if st.ewma_latency_ms <= 0 else round(0.3 * latency_ms + 0.7 * st.ewma_latency_ms, 2)
+        if remaining_reqs is not None:
+            st.remaining_requests = remaining_reqs
+        self.active_provider = provider_name
+        self.active_tier = tier
+
+    def _record_failure(
+        self,
+        provider_name: str,
+        exc: Exception,
+        retry_after: Optional[float] = None,
+        status_code: Optional[int] = None,
+    ) -> str:
+        now = self._now_fn()
+        st = self.states[provider_name]
+        st.fail_streak += 1
+        st.last_latency_ms = None
+        st.last_error = str(exc)[:180]
+
+        if isinstance(exc, ProviderAuthError) or status_code in (401, 403):
+            st.disabled_reason = f"Auth failure ({status_code or 401}): {str(exc)[:120]}"
+            st.cooldown_until = float("inf")
+            return "auth_disabled"
+
+        if status_code == 429 or "429" in str(exc) or "quota_exceeded" in str(exc).lower():
+            backoff = min(120.0, (2.0 ** min(st.fail_streak, 6)) + random.uniform(0.25, 1.5))
+            cooldown = max(retry_after or 0.0, backoff)
+            st.cooldown_until = now + cooldown
+            return f"rate_limited ({cooldown:.1f}s cooldown)"
+
+        backoff = min(60.0, (1.5 * (2.0 ** min(st.fail_streak - 1, 5))) + random.uniform(0.15, 0.85))
+        st.cooldown_until = now + backoff
+        return f"transient ({backoff:.1f}s cooldown)"
+
+    async def _discover_groq_models(self, headers: dict[str, str], default_model: str, timeout_s: float) -> list[str]:
+        now = self._now_fn()
+        cached = self._discovered_models_cache.get("groq")
+        if cached and (now - cached[0]) < self.models_cache_ttl_seconds and cached[1]:
+            return list(cached[1])
+
+        try:
+            async with httpx.AsyncClient(timeout=min(8.0, timeout_s)) as client:
+                m_resp = await client.get("https://api.groq.com/openai/v1/models", headers=headers)
+                if m_resp.status_code == 200:
+                    excluded = ("guard", "whisper", "tts", "orpheus", "playai", "canopylabs", "compound")
+                    included = ("llama", "qwen", "mixtral", "gemma", "deepseek", "gpt-oss")
+                    ids = [
+                        str(m.get("id", ""))
+                        for m in m_resp.json().get("data", [])
+                        if m.get("id")
+                        and not any(bad in str(m["id"]).lower() for bad in excluded)
+                        and any(ok in str(m["id"]).lower() for ok in included)
+                    ]
+                    ordered: list[str] = []
+                    if default_model in ids:
+                        ordered.append(default_model)
+                    for pref in ("llama-3.3", "llama3-70b", "llama-3.1", "llama-3.", "qwen", "gpt-oss", "mixtral", "gemma"):
+                        for mid in ids:
+                            if pref in mid.lower() and mid not in ordered:
+                                ordered.append(mid)
+                    for mid in ids:
+                        if mid not in ordered:
+                            ordered.append(mid)
+                    if ordered:
+                        top = ordered[:3]
+                        self._discovered_models_cache["groq"] = (now, top)
+                        return top
+        except Exception:
+            pass
+        return [default_model]
+
+    async def _resolve_gemini_model(self, api_key: str, preferred_model: str, timeout_s: float) -> str:
+        now = self._now_fn()
+        cached = self._discovered_models_cache.get("gemini")
+        if cached and (now - cached[0]) < self.models_cache_ttl_seconds and cached[1]:
+            models = cached[1]
+            return preferred_model if preferred_model in models else models[0]
+
+        try:
+            async with httpx.AsyncClient(timeout=min(5.0, timeout_s)) as client:
+                resp = await client.get(
+                    "https://generativelanguage.googleapis.com/v1beta/models",
+                    headers={"x-goog-api-key": api_key},
+                )
+                if resp.status_code == 200:
+                    data = resp.json()
+                    raw_models = data.get("models", []) if isinstance(data, dict) else []
+                    supported = []
+                    for item in raw_models:
+                        if not isinstance(item, dict):
+                            continue
+                        methods = item.get("supportedGenerationMethods") or []
+                        if "generateContent" not in methods:
+                            continue
+                        name = str(item.get("name", "")).removeprefix("models/").strip()
+                        if name and "embedding" not in name.lower():
+                            supported.append(name)
+                    if supported:
+                        self._discovered_models_cache["gemini"] = (now, supported)
+                        if preferred_model in supported:
+                            return preferred_model
+                        for cand_pref in ("gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"):
+                            if cand_pref in supported:
+                                return cand_pref
+                        return supported[0]
+        except Exception:
+            pass
+        return preferred_model
+
     async def probe_freellmapi_health(self, force: bool = False) -> dict[str, Any]:
         """Lightweight cached probe (2s timeout, 30s TTL) against GET {FREELLMAPI_BASE_URL}/models."""
+        if os.getenv("FREELLMAPI_ENABLED", "false").strip().lower() != "true":
+            return {
+                "status": "unconfigured",
+                "models_available": 0,
+                "last_routed_via": self.last_routed_via,
+            }
         base_url = normalize_freellmapi_base_url(os.getenv("FREELLMAPI_BASE_URL", ""))
         api_key = os.getenv("FREELLMAPI_API_KEY", "").strip()
         if not base_url or not api_key:
@@ -275,7 +621,7 @@ class HydraRouter:
                 "last_routed_via": self.last_routed_via,
             }
 
-        now = time.monotonic()
+        now = self._now_fn()
         if not force and self._freellmapi_probe_cache is not None and (now - self._freellmapi_probe_ts) < 30.0:
             cached = dict(self._freellmapi_probe_cache)
             cached["last_routed_via"] = self.last_routed_via
@@ -287,6 +633,7 @@ class HydraRouter:
             "models_available": 0,
             "last_routed_via": self.last_routed_via,
         }
+        st = self.states["freellmapi"]
         try:
             async with httpx.AsyncClient(timeout=2.0) as client:
                 resp = await client.get(
@@ -299,11 +646,8 @@ class HydraRouter:
                 if is_html_response(content_type, raw_body):
                     msg = f"Probe HTTP {resp.status_code} HTML response: {snippet or '(empty)'}"
                     logger.warning("[HYDRA] FREELLMAPI %s", msg)
-                    self.health_state["freellmapi"] = {
-                        "healthy": False,
-                        "last_error": msg[:180],
-                        "last_latency_ms": None,
-                    }
+                    st.last_error = msg[:180]
+                    st.cooldown_until = now + 10.0
                 elif resp.status_code == 200:
                     payload = json.loads(raw_body)
                     models_list = payload.get("data") if isinstance(payload, dict) else None
@@ -315,63 +659,57 @@ class HydraRouter:
                         "models_available": count,
                         "last_routed_via": self.last_routed_via,
                     }
-                    self.health_state["freellmapi"] = {
-                        "healthy": True,
-                        "last_error": None,
-                        "last_latency_ms": self.health_state["freellmapi"].get("last_latency_ms"),
-                    }
+                    st.last_error = None
+                    st.cooldown_until = 0.0
                 else:
-                    self.health_state["freellmapi"] = {
-                        "healthy": False,
-                        "last_error": f"Probe HTTP {resp.status_code}: {snippet}"[:180],
-                        "last_latency_ms": None,
-                    }
+                    st.last_error = f"Probe HTTP {resp.status_code}: {snippet}"[:180]
         except Exception as exc:
-            self.health_state["freellmapi"] = {
-                "healthy": False,
-                "last_error": f"Probe error: {str(exc)[:120]}",
-                "last_latency_ms": None,
-            }
+            st.last_error = f"Probe error: {str(exc)[:120]}"
 
         self._freellmapi_probe_cache = dict(result)
         self._freellmapi_probe_ts = now
         return result
 
     def get_provider_statuses(self) -> list[HydraProviderStatus]:
+        now = self._now_fn()
         statuses: list[HydraProviderStatus] = []
-        for cfg in self._ordered_configs():
+        for cfg in self.provider_configs:
             configured = self._is_configured(cfg)
-            state = self.health_state[cfg.name]
-            healthy = configured and (
-                bool(state["healthy"]) or (state["last_error"] is None and state["last_latency_ms"] is None)
-            )
+            st = self.states[cfg.name]
+            healthy = configured and (not st.disabled_reason) and (now >= st.cooldown_until)
             statuses.append(
                 HydraProviderStatus(
                     name=cfg.name,
                     tier=cfg.tier,  # type: ignore[arg-type]
                     configured=configured,
                     healthy=healthy,
-                    model=resolve_freellmapi_model("actor") if cfg.kind == "freellmapi" else cfg.model,
-                    last_error=state["last_error"],
-                    last_latency_ms=state["last_latency_ms"],
+                    model=self._default_model_for_cfg(cfg, "actor"),
+                    last_error=st.disabled_reason or st.last_error,
+                    last_latency_ms=st.last_latency_ms,
                 )
             )
         return statuses
 
     def current_tier(self) -> str:
-        for cfg in self._ordered_configs():
-            configured = self._is_configured(cfg)
-            state = self.health_state[cfg.name]
-            healthy = configured and (
-                bool(state["healthy"]) or (state["last_error"] is None and state["last_latency_ms"] is None)
-            )
-            if healthy:
+        now = self._now_fn()
+        for cfg in self.provider_configs:
+            st = self.states[cfg.name]
+            if self._is_configured(cfg) and not st.disabled_reason and now >= st.cooldown_until:
                 return cfg.tier
         return "TIER_3"
 
     async def _call_gemini(
-        self, api_key: str, cfg: ProviderConfig, messages: list[dict[str, str]], json_mode: bool
-    ) -> tuple[str, int]:
+        self,
+        api_key: str,
+        cfg: ProviderConfig,
+        messages: list[dict[str, str]],
+        json_mode: bool,
+        max_tokens: int,
+        timeout_s: float,
+    ) -> tuple[str, int, str, Optional[int]]:
+        target_model = await self._resolve_gemini_model(api_key, self._default_model_for_cfg(cfg), timeout_s)
+        endpoint = cfg.endpoint.format(model=target_model)
+
         system_parts = [m["content"] for m in messages if m["role"] == "system"]
         user_contents = [
             {
@@ -381,64 +719,91 @@ class HydraRouter:
             for m in messages
             if m["role"] != "system"
         ]
-        payload: dict[str, Any] = {"contents": user_contents}
+        gen_cfg: dict[str, Any] = {
+            "temperature": 0.1,
+            "maxOutputTokens": min(max_tokens, cfg.capabilities.max_output_tokens),
+        }
+        if json_mode and cfg.capabilities.supports_json_mode:
+            gen_cfg["responseMimeType"] = "application/json"
+
+        payload: dict[str, Any] = {"contents": user_contents, "generationConfig": gen_cfg}
         if system_parts:
             payload["systemInstruction"] = {"parts": [{"text": "\n\n".join(system_parts)}]}
-        if json_mode:
-            payload["generationConfig"] = {"responseMimeType": "application/json"}
 
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(timeout_s, connect=min(8.0, timeout_s))) as client:
             resp = await client.post(
-                cfg.endpoint,
+                endpoint,
                 headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
                 json=payload,
             )
             if resp.status_code == 400 and json_mode:
-                payload.pop("generationConfig", None)
+                gen_cfg.pop("responseMimeType", None)
                 resp = await client.post(
-                    cfg.endpoint,
+                    endpoint,
                     headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
                     json=payload,
                 )
-            if resp.status_code == 429 or resp.status_code >= 500:
-                raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:240]}")
-            resp.raise_for_status()
+
+            rem = parse_remaining_requests(resp.headers)
+            if resp.status_code in (401, 403):
+                raise ProviderAuthError(f"HTTP {resp.status_code}: {resp.text[:200]}")
+            if resp.status_code == 429:
+                retry_after = parse_retry_after_seconds(resp.headers)
+                err = RuntimeError(f"HTTP 429: {resp.text[:200]}")
+                setattr(err, "status_code", 429)
+                setattr(err, "retry_after", retry_after)
+                raise err
+            if resp.status_code >= 500 or resp.status_code >= 400:
+                err = RuntimeError(f"HTTP {resp.status_code}: {resp.text[:200]}")
+                setattr(err, "status_code", resp.status_code)
+                raise err
+
             data = resp.json()
-            candidates = data.get("candidates", [])
-            if not candidates:
-                raise RuntimeError("Empty Gemini candidate response")
-            parts = candidates[0].get("content", {}).get("parts", [])
-            text = "".join(p.get("text", "") for p in parts)
-            usage = data.get("usageMetadata", {}).get("totalTokenCount", len(text) // 4)
-            return text, int(usage)
+            candidates = data.get("candidates") or []
+            if not isinstance(candidates, list) or not candidates:
+                raise EmptyCompletionError("Empty Gemini candidate list")
+
+            first = candidates[0] if isinstance(candidates[0], dict) else {}
+            finish_reason = str(first.get("finishReason", "")).upper()
+            if finish_reason == "MAX_TOKENS":
+                raise TruncatedOutputError("Gemini generation truncated (finishReason=MAX_TOKENS)")
+            if finish_reason in ("SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT"):
+                raise EmptyCompletionError(f"Gemini blocked completion (finishReason={finish_reason})")
+
+            parts = first.get("content", {}).get("parts", []) if isinstance(first.get("content"), dict) else []
+            text = "".join(str(p.get("text", "")) for p in parts if isinstance(p, dict)).strip()
+            if not text:
+                raise EmptyCompletionError("Gemini returned empty completion text")
+
+            usage_meta = data.get("usageMetadata") if isinstance(data.get("usageMetadata"), dict) else {}
+            usage = int(usage_meta.get("totalTokenCount", max(1, len(text) // 4)))
+            return text, usage, target_model, rem
 
     async def _call_freellmapi(
         self,
         api_key: str,
         cfg: ProviderConfig,
         messages: list[dict[str, str]],
-        role: RoutingRole = "actor",
-        max_tokens: int = 1400,
+        role: RoutingRole,
+        max_tokens: int,
+        timeout_s: float,
         on_telemetry: Optional[TelemetryCallback] = None,
-    ) -> tuple[str, int, str, Optional[str], Optional[str]]:
+    ) -> tuple[str, int, str, Optional[str], Optional[str], Optional[int]]:
         base_url = normalize_freellmapi_base_url(os.getenv("FREELLMAPI_BASE_URL", ""))
         if not base_url:
             raise RuntimeError("FREELLMAPI_BASE_URL not configured or invalid")
 
         target_model = resolve_freellmapi_model(role)
-        cfg.model = target_model
         endpoint = f"{base_url}/chat/completions"
-
-        # Zero-crash schema handling: do NOT force response_format on FreeLLMAPI upstream models
         body: dict[str, Any] = {
             "model": target_model,
             "messages": messages,
             "temperature": 0.1,
-            "max_tokens": max_tokens,
+            "max_tokens": min(max_tokens, cfg.capabilities.max_output_tokens),
         }
 
         for attempt in (0, 1):
-            async with httpx.AsyncClient(timeout=self.freellmapi_timeout) as client:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(timeout_s, connect=min(8.0, timeout_s))) as client:
                 resp = await client.post(
                     endpoint,
                     headers={
@@ -450,9 +815,13 @@ class HydraRouter:
 
             raw_body = resp.text
             content_type = resp.headers.get("content-type", "")
+            rem = parse_remaining_requests(resp.headers)
             html_body = is_html_response(content_type, raw_body)
             snippet = _format_response_snippet(raw_body)
             is_transient_cold_start = resp.status_code in (502, 503, 504)
+
+            if resp.status_code in (401, 403):
+                raise ProviderAuthError(f"HTTP {resp.status_code}: {snippet}")
 
             if html_body or is_transient_cold_start:
                 kind_label = "HTML" if html_body else (content_type or "transient")
@@ -470,29 +839,43 @@ class HydraRouter:
                     await asyncio.sleep(self.freellmapi_cold_start_delay)
                     continue
 
-                raise RuntimeError(
-                    f"HTTP {resp.status_code} {'HTML' if html_body else 'transient'} response from FreeLLMAPI: {snippet}"
-                )
+                err = RuntimeError(f"HTTP {resp.status_code} {'HTML' if html_body else 'transient'} response from FreeLLMAPI: {snippet}")
+                setattr(err, "status_code", resp.status_code)
+                raise err
 
-            if resp.status_code == 429 or resp.status_code >= 400 or self._is_quota_exceeded_body(raw_body):
-                raise RuntimeError(f"HTTP {resp.status_code}: {snippet}")
+            if resp.status_code == 429 or self._is_quota_exceeded_body(raw_body):
+                err = RuntimeError(f"HTTP {resp.status_code}: {snippet}")
+                setattr(err, "status_code", 429)
+                setattr(err, "retry_after", parse_retry_after_seconds(resp.headers))
+                raise err
+
+            if resp.status_code >= 400:
+                err = RuntimeError(f"HTTP {resp.status_code}: {snippet}")
+                setattr(err, "status_code", resp.status_code)
+                raise err
 
             routed_via = resp.headers.get("x-routed-via")
             fallback_attempts = resp.headers.get("x-fallback-attempts")
 
-            try:
-                data = json.loads(raw_body)
-            except Exception as exc:
-                raise RuntimeError(f"Invalid JSON from FreeLLMAPI (HTTP {resp.status_code}): {snippet or exc}") from exc
-
+            data = json.loads(raw_body)
             choices = data.get("choices") or []
-            if not choices:
-                raise RuntimeError("Empty choices returned by FreeLLMAPI")
-            text = choices[0].get("message", {}).get("content", "") or ""
-            if not text:
-                raise RuntimeError("Empty message content returned by FreeLLMAPI")
-            usage = data.get("usage", {}).get("total_tokens", len(text) // 4)
-            return text, int(usage), target_model, routed_via, fallback_attempts
+            if not isinstance(choices, list) or not choices:
+                raise EmptyCompletionError("Empty choices returned by FreeLLMAPI")
+
+            choice = choices[0] if isinstance(choices[0], dict) else {}
+            if str(choice.get("finish_reason", "")).lower() == "length":
+                raise TruncatedOutputError("FreeLLMAPI truncated output (finish_reason=length)")
+
+            msg_obj = choice.get("message") if isinstance(choice.get("message"), dict) else {}
+            text = str(msg_obj.get("content") or "")
+            if cfg.capabilities.strip_think_tags:
+                text = strip_reasoning_think_tags(text)
+            if not text.strip():
+                raise EmptyCompletionError("Empty message content returned by FreeLLMAPI")
+
+            usage_obj = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+            usage = int(usage_obj.get("total_tokens", max(1, len(text) // 4)))
+            return text, usage, target_model, routed_via, fallback_attempts, rem
 
         raise RuntimeError("FreeLLMAPI failed after cold-start retry")
 
@@ -502,8 +885,9 @@ class HydraRouter:
         cfg: ProviderConfig,
         messages: list[dict[str, str]],
         json_mode: bool,
-        max_tokens: int = 1400,
-    ) -> tuple[str, int]:
+        max_tokens: int,
+        timeout_s: float,
+    ) -> tuple[str, int, str, Optional[int]]:
         endpoint = api_key_or_url if cfg.name == "local_slm" else cfg.endpoint
         if cfg.name == "local_slm" and not endpoint.endswith("/chat/completions"):
             endpoint = endpoint.rstrip("/") + "/v1/chat/completions"
@@ -512,49 +896,28 @@ class HydraRouter:
         if cfg.name != "local_slm":
             headers["Authorization"] = f"Bearer {api_key_or_url}"
 
-        candidate_models = [cfg.model]
+        base_model = self._default_model_for_cfg(cfg)
         if cfg.name == "groq":
-            try:
-                async with httpx.AsyncClient(timeout=8.0) as discovery_client:
-                    m_resp = await discovery_client.get("https://api.groq.com/openai/v1/models", headers=headers)
-                    if m_resp.status_code == 200:
-                        excluded = ("guard", "whisper", "tts", "orpheus", "playai", "canopylabs", "compound")
-                        included = ("llama", "qwen", "mixtral", "gemma", "deepseek", "gpt-oss")
-                        ids = [
-                            m.get("id", "")
-                            for m in m_resp.json().get("data", [])
-                            if m.get("id")
-                            and not any(bad in m["id"].lower() for bad in excluded)
-                            and any(ok in m["id"].lower() for ok in included)
-                        ]
-                        ordered: list[str] = []
-                        for pref in ("llama-3.3", "llama3-70b", "llama-3.1", "llama-3.", "qwen", "gpt-oss", "mixtral", "gemma"):
-                            for mid in ids:
-                                if pref in mid.lower() and mid not in ordered:
-                                    ordered.append(mid)
-                        for mid in ids:
-                            if mid not in ordered:
-                                ordered.append(mid)
-                        if ordered:
-                            candidate_models = ordered[:3]
-                            cfg.model = ordered[0]
-            except Exception:
-                pass
+            candidate_models = await self._discover_groq_models(headers, base_model, timeout_s)
+        else:
+            candidate_models = [base_model]
 
         last_exc: Optional[Exception] = None
+        capped_max_tokens = min(max_tokens, cfg.capabilities.max_output_tokens)
+
         for cand_model in candidate_models:
-            enforce_json = json_mode and cfg.name in ("groq", "deepseek") and "qwen" not in cand_model.lower()
+            enforce_json = json_mode and cfg.capabilities.supports_json_mode and "qwen" not in cand_model.lower()
 
             async def send_req(use_json_fmt: bool, req_msgs: list[dict[str, str]]) -> httpx.Response:
                 body: dict[str, Any] = {
                     "model": cand_model,
                     "messages": req_msgs,
                     "temperature": 0.1,
-                    "max_tokens": max_tokens,
+                    "max_tokens": capped_max_tokens,
                 }
                 if use_json_fmt:
                     body["response_format"] = {"type": "json_object"}
-                async with httpx.AsyncClient(timeout=self.timeout) as client:
+                async with httpx.AsyncClient(timeout=httpx.Timeout(timeout_s, connect=min(8.0, timeout_s))) as client:
                     return await client.post(endpoint, headers=headers, json=body)
 
             resp = await send_req(enforce_json, messages)
@@ -569,19 +932,50 @@ class HydraRouter:
                     ]
                     resp = await send_req(False, repaired)
 
-            if resp.status_code in (404, 429) or resp.status_code >= 500 or (resp.status_code == 400 and "terms" in resp.text.lower()):
-                last_exc = RuntimeError(f"HTTP {resp.status_code}: {resp.text[:240]}")
+            rem = parse_remaining_requests(resp.headers)
+            if resp.status_code in (401, 403):
+                raise ProviderAuthError(f"HTTP {resp.status_code}: {resp.text[:200]}")
+
+            if resp.status_code == 429:
+                err = RuntimeError(f"HTTP 429: {resp.text[:200]}")
+                setattr(err, "status_code", 429)
+                setattr(err, "retry_after", parse_retry_after_seconds(resp.headers))
+                last_exc = err
                 if cfg.name == "groq":
                     continue
-                raise last_exc
+                raise err
+
+            if resp.status_code == 404 or resp.status_code >= 500 or (resp.status_code == 400 and "terms" in resp.text.lower()):
+                err = RuntimeError(f"HTTP {resp.status_code}: {resp.text[:200]}")
+                setattr(err, "status_code", resp.status_code)
+                last_exc = err
+                if cfg.name == "groq":
+                    continue
+                raise err
+
             if resp.status_code >= 400:
-                raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:240]}")
-            resp.raise_for_status()
+                err = RuntimeError(f"HTTP {resp.status_code}: {resp.text[:200]}")
+                setattr(err, "status_code", resp.status_code)
+                raise err
+
             data = resp.json()
-            text = data["choices"][0]["message"]["content"]
-            usage = data.get("usage", {}).get("total_tokens", len(text) // 4)
-            cfg.model = cand_model
-            return text, int(usage)
+            choices = data.get("choices") or []
+            if not isinstance(choices, list) or not choices:
+                raise EmptyCompletionError(f"Empty choices returned by {cfg.name}")
+
+            choice = choices[0] if isinstance(choices[0], dict) else {}
+            if str(choice.get("finish_reason", "")).lower() == "length":
+                raise TruncatedOutputError(f"{cfg.name} truncated output (finish_reason=length)")
+
+            msg_obj = choice.get("message") if isinstance(choice.get("message"), dict) else {}
+            raw_text = str(msg_obj.get("content") or "")
+            text = strip_reasoning_think_tags(raw_text) if cfg.capabilities.strip_think_tags else raw_text.strip()
+            if not text.strip():
+                raise EmptyCompletionError(f"Empty content returned by {cfg.name}")
+
+            usage_obj = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+            usage = int(usage_obj.get("total_tokens", max(1, len(text) // 4)))
+            return text, usage, cand_model, rem
 
         if last_exc:
             raise last_exc
@@ -592,19 +986,48 @@ class HydraRouter:
         messages: list[dict[str, str]],
         json_mode: bool = True,
         on_telemetry: Optional[TelemetryCallback] = None,
-        max_tokens: int = 1400,
+        max_tokens: int = 4096,
         preferred_provider: Optional[str] = None,
         role: RoutingRole = "actor",
+        exclude_providers: tuple[str, ...] = (),
+        sensitivity: SensitivityLevel = "standard",
+        deadline_seconds: Optional[float] = None,
     ) -> HydraCompletion:
         errors: list[str] = []
-        ordered_cfgs = self._ordered_configs(preferred_provider)
+        allow_freellmapi = sensitivity != "secret"
+        ordered_cfgs = self.candidates(
+            role=role,
+            exclude=exclude_providers,
+            preferred_provider=preferred_provider,
+            allow_freellmapi=allow_freellmapi,
+        )
+        # If exclude_providers left zero healthy candidates (single-provider deployment), gracefully fall back
+        if not ordered_cfgs and exclude_providers:
+            ordered_cfgs = self.candidates(
+                role=role,
+                exclude=(),
+                preferred_provider=preferred_provider,
+                allow_freellmapi=allow_freellmapi,
+            )
+
+        global_deadline = self._now_fn() + (deadline_seconds or self.global_deadline_seconds)
 
         for cfg in ordered_cfgs:
+            remaining_budget = global_deadline - self._now_fn()
+            if remaining_budget <= 0.25:
+                errors.append("Global Hydra completion deadline exceeded.")
+                if on_telemetry:
+                    await on_telemetry("telemetry", "[HYDRA] Global completion deadline reached; halting failover cascade.")
+                break
+
             secret = self._resolve_secret(cfg)
             if not secret:
                 continue
 
-            route_model = resolve_freellmapi_model(role) if cfg.kind == "freellmapi" else cfg.model
+            base_timeout = self.freellmapi_timeout_seconds if cfg.kind == "freellmapi" else self.timeout_seconds
+            hop_timeout = min(base_timeout, max(1.0, remaining_budget))
+
+            route_model = self._default_model_for_cfg(cfg, role)
             if on_telemetry:
                 await on_telemetry("telemetry", f"[HYDRA] Routing inference to {cfg.name.upper()} ({cfg.tier} / {route_model})")
 
@@ -612,27 +1035,26 @@ class HydraRouter:
             routed_via: Optional[str] = None
             fallback_attempts: Optional[str] = None
             used_model = route_model
+            remaining_reqs: Optional[int] = None
+
             try:
                 if cfg.kind == "gemini":
-                    content, tokens = await self._call_gemini(secret, cfg, messages, json_mode)
+                    content, tokens, used_model, remaining_reqs = await self._call_gemini(
+                        secret, cfg, messages, json_mode, max_tokens=max_tokens, timeout_s=hop_timeout
+                    )
                 elif cfg.kind == "freellmapi":
-                    content, tokens, used_model, routed_via, fallback_attempts = await self._call_freellmapi(
-                        secret, cfg, messages, role=role, max_tokens=max_tokens, on_telemetry=on_telemetry
+                    content, tokens, used_model, routed_via, fallback_attempts, remaining_reqs = await self._call_freellmapi(
+                        secret, cfg, messages, role=role, max_tokens=max_tokens, timeout_s=hop_timeout, on_telemetry=on_telemetry
                     )
                     if routed_via:
                         self.last_routed_via = routed_via
                 else:
-                    content, tokens = await self._call_openai_compat(secret, cfg, messages, json_mode, max_tokens=max_tokens)
-                    used_model = cfg.model
+                    content, tokens, used_model, remaining_reqs = await self._call_openai_compat(
+                        secret, cfg, messages, json_mode, max_tokens=max_tokens, timeout_s=hop_timeout
+                    )
 
                 latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
-                self.health_state[cfg.name] = {
-                    "healthy": True,
-                    "last_error": None,
-                    "last_latency_ms": latency_ms,
-                }
-                self.active_provider = cfg.name
-                self.active_tier = cfg.tier
+                self._record_success(cfg.name, cfg.tier, latency_ms, remaining_reqs)
 
                 if on_telemetry:
                     if cfg.kind == "freellmapi" and routed_via:
@@ -648,7 +1070,7 @@ class HydraRouter:
                     else:
                         await on_telemetry(
                             "telemetry",
-                            f"[HYDRA] {cfg.name.upper()} responded in {latency_ms}ms (~{tokens} tokens).",
+                            f"[HYDRA] {cfg.name.upper()} ({used_model}) responded in {latency_ms}ms (~{tokens} tokens).",
                         )
 
                 return HydraCompletion(
@@ -661,20 +1083,20 @@ class HydraRouter:
                     routed_via=routed_via,
                     fallback_attempts=fallback_attempts,
                 )
-            except (httpx.TimeoutException, httpx.ConnectError, socket.gaierror, OSError, RuntimeError, httpx.HTTPStatusError) as exc:
-                err_msg = f"{cfg.name}: {type(exc).__name__} - {str(exc)}"
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                status_code = getattr(exc, "status_code", None)
+                retry_after = getattr(exc, "retry_after", None)
+                classification = self._record_failure(cfg.name, exc, retry_after=retry_after, status_code=status_code)
+                err_msg = f"{cfg.name}: {type(exc).__name__} ({classification}) - {str(exc)[:140]}"
                 errors.append(err_msg)
-                self.health_state[cfg.name] = {
-                    "healthy": False,
-                    "last_error": str(exc)[:180],
-                    "last_latency_ms": None,
-                }
                 if on_telemetry:
+                    prefix = "[HYDRA ALERT]" if classification == "auth_disabled" else "[HYDRA FAILOVER]"
                     await on_telemetry(
                         "telemetry",
-                        f"[HYDRA FAILOVER] {cfg.name.upper()} fault ({str(exc)[:100]}). Cascading to next provider...",
+                        f"{prefix} {cfg.name.upper()} [{classification}]: {str(exc)[:100]}",
                     )
-                await asyncio.sleep(0.05)
 
         # Tier 2: Low-Bandwidth Relay hook
         relay_reply = await self.relay.transmit_compact(messages[-1]["content"][:240] if messages else "")
@@ -691,5 +1113,5 @@ class HydraRouter:
 
         # Tier 3: Async Persistence Queue
         self.active_tier = "TIER_3"
-        reason = "; ".join(errors) if errors else "No Tier 0/1 provider keys configured"
+        reason = "; ".join(errors) if errors else "No healthy/configured Tier 0/1 providers available"
         raise RuntimeError(f"HYDRA_EXHAUSTED: {reason}")

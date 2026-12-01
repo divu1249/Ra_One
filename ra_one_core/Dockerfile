@@ -7,16 +7,23 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 
 RUN apt-get update && apt-get install -y --no-install-recommends curl \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 raone \
+    && useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin raone
 
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY . .
+COPY --chown=raone:raone . .
+
+RUN mkdir -p /app/.raone_snapshots /app/data /app/tools/learned /app/strategies \
+    && chown -R raone:raone /app/.raone_snapshots /app/data /app/tools /app/strategies
+
+USER raone
 
 EXPOSE 8000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD curl -f http://localhost:8000/health || exit 1
+  CMD curl -fsS http://127.0.0.1:8000/health || exit 1
 
-CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["python", "main.py"]

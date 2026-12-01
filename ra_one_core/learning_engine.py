@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import tempfile
 import time
 from typing import Any, Optional
 
@@ -15,8 +16,9 @@ class KnowledgeStore:
 
     def __init__(self, store_path: str = "data/knowledge_store.json") -> None:
         self.store_path = store_path
-        self._data: dict[str, Any] = {"documents": [], "rules": []}
+        self._data: dict[str, Any] = {"documents": [], "rules": [], "next_rule_id": 1}
         self._loaded = False
+        self.last_load_error: Optional[str] = None
 
     def _ensure_loaded(self) -> None:
         if self._loaded:
@@ -25,19 +27,43 @@ class KnowledgeStore:
             try:
                 with open(self.store_path, "r", encoding="utf-8") as handle:
                     parsed = json.load(handle)
-                if isinstance(parsed, dict):
-                    self._data = {
-                        "documents": list(parsed.get("documents", [])),
-                        "rules": list(parsed.get("rules", [])),
-                    }
-            except Exception:
-                self._data = {"documents": [], "rules": []}
+                if not isinstance(parsed, dict):
+                    raise ValueError("KnowledgeStore root must be a JSON object.")
+                rules = list(parsed.get("rules", []))
+                max_existing_id = max((int(r.get("id", 0)) for r in rules if isinstance(r, dict)), default=0)
+                stored_next = int(parsed.get("next_rule_id", max_existing_id + 1))
+                self._data = {
+                    "documents": list(parsed.get("documents", [])),
+                    "rules": rules,
+                    "next_rule_id": max(stored_next, max_existing_id + 1),
+                }
+            except Exception as exc:
+                quarantine = f"{self.store_path}.corrupt.{int(time.time() * 1000)}"
+                try:
+                    os.replace(self.store_path, quarantine)
+                except OSError:
+                    quarantine = self.store_path
+                self.last_load_error = f"Quarantined corrupt knowledge store to '{quarantine}': {exc}"
+                self._data = {"documents": [], "rules": [], "next_rule_id": 1}
         self._loaded = True
 
     def _persist(self) -> None:
-        os.makedirs(os.path.dirname(os.path.abspath(self.store_path)), exist_ok=True)
-        with open(self.store_path, "w", encoding="utf-8") as handle:
-            json.dump(self._data, handle, indent=2)
+        parent = os.path.dirname(os.path.abspath(self.store_path))
+        os.makedirs(parent, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(prefix=".tmp_ks_", dir=parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(self._data, handle, indent=2)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, self.store_path)
+        except Exception:
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+            raise
 
     def upsert_document(
         self,
@@ -98,8 +124,10 @@ class KnowledgeStore:
         source_urls: Optional[list[str]] = None,
     ) -> dict[str, Any]:
         self._ensure_loaded()
+        rule_id = int(self._data.get("next_rule_id", 1))
+        self._data["next_rule_id"] = rule_id + 1
         rule = {
-            "id": len(self._data["rules"]) + 1,
+            "id": rule_id,
             "task_domain": task_domain[:120],
             "error_signature": error_signature[:180],
             "winning_strategy": winning_strategy[:800],
@@ -135,6 +163,7 @@ class KnowledgeStore:
             "rules_count": len(self._data["rules"]),
             "documents": list(reversed(self._data["documents"]))[:50],
             "rules": list(reversed(self._data["rules"]))[:50],
+            "load_warning": self.last_load_error,
         }
 
 
@@ -165,8 +194,7 @@ class LearningEngine:
 
     def _save_registry(self, items: list[dict[str, Any]]) -> None:
         os.makedirs(self.abs_tools_dir, exist_ok=True)
-        with open(self.registry_path, "w", encoding="utf-8") as handle:
-            json.dump(items, handle, indent=2)
+        self.mutation_engine._atomic_write_text(self.registry_path, json.dumps(items, indent=2))
 
     def list_learned_tools(self) -> list[dict[str, Any]]:
         return self._load_registry()
@@ -177,7 +205,8 @@ class LearningEngine:
             return "None registered yet."
         lines = []
         for tool in tools[:15]:
-            lines.append(f"- {tool['name']} ({tool['file_path']}): {tool['description']}")
+            mod_import = f"tools.learned.{tool['name']}"
+            lines.append(f"- {tool['name']} (import {mod_import} | {tool['file_path']}): {tool['description']}")
         return "\n".join(lines)
 
     def promote_tool(
@@ -185,8 +214,11 @@ class LearningEngine:
         tool_name: str,
         description: str,
         code: str,
-        critic_approved: bool = True,
+        critic_approved: bool = False,
     ) -> dict[str, Any]:
+        if not critic_approved:
+            return {"ok": False, "error": "Critic approval required before promoting learned tool."}
+
         clean_name = tool_name.strip()
         if not TOOL_NAME_PATTERN.match(clean_name):
             return {
@@ -198,9 +230,31 @@ class LearningEngine:
         if not staged.get("passed"):
             return {"ok": False, "error": str(staged.get("report", "Tool verification failed."))}
 
-        applied = self.mutation_engine.apply_mutation(str(staged["mutation_id"]), critic_approved=critic_approved)
+        mut_id = str(staged["mutation_id"])
+        approval = self.mutation_engine.record_critic_approval(mut_id, expected_code_sha256=staged.get("code_sha256"))
+        if not approval.get("ok"):
+            return {"ok": False, "error": str(approval.get("error", "Critic approval binding failed."))}
+
+        if not self.mutation_engine.is_live_mutations_enabled():
+            return {
+                "ok": True,
+                "staged_only": True,
+                "mutation_id": mut_id,
+                "tool": None,
+                "message": f"Tool '{clean_name}' staged and critic-approved ({mut_id}); ALLOW_LIVE_MUTATIONS=false prevented live apply.",
+            }
+
+        applied = self.mutation_engine.apply_mutation(
+            mut_id,
+            critic_approved=True,
+            expected_code_sha256=staged.get("code_sha256"),
+        )
         if not applied.get("ok"):
             return {"ok": False, "error": str(applied.get("error", "Tool registration failed."))}
+
+        init_path = os.path.join(self.abs_tools_dir, "__init__.py")
+        if not os.path.exists(init_path):
+            self.mutation_engine._atomic_write_text(init_path, "# Synthesized learned tools package\n")
 
         registry = self._load_registry()
         entry = {
@@ -218,7 +272,7 @@ class LearningEngine:
             error_signature="learned_tool",
             winning_strategy=f"Promoted reusable tool '{clean_name}' at {rel_path}: {entry['description']}",
         )
-        return {"ok": True, "tool": entry, "mutation_id": staged["mutation_id"]}
+        return {"ok": True, "staged_only": False, "tool": entry, "mutation_id": mut_id}
 
     @staticmethod
     def infer_domain(task: str) -> str:

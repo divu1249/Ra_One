@@ -47,8 +47,8 @@ class Phase1SecurityTests(unittest.TestCase):
         self.assertEqual(resolve_bind_port({"RA_ONE_CORE_PORT": "9100"}), 9100)
 
     def test_resolve_client_ip_ignores_xff_unless_trust_proxy_enabled(self) -> None:
-        self.assertEqual(resolve_client_ip("10.0.0.5", "203.0.113.9, 10.0.0.5", trust_proxy=False), "10.0.0.5")
-        self.assertEqual(resolve_client_ip("10.0.0.5", "203.0.113.9, 10.0.0.5", trust_proxy=True), "203.0.113.9")
+        self.assertEqual(resolve_client_ip("10.0.0.5", "203.0.113.9, 198.51.100.1", trust_proxy=False), "10.0.0.5")
+        self.assertEqual(resolve_client_ip("10.0.0.5", "198.51.100.99, 203.0.113.9", trust_proxy=True), "203.0.113.9")
 
     def test_rate_limiter_enforces_limit_and_recovers_after_window(self) -> None:
         limiter = InMemoryRateLimiter(max_requests=2, window_seconds=10.0)

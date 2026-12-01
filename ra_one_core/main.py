@@ -3,18 +3,19 @@ import json
 import os
 import sys
 import time
-from typing import Any, AsyncGenerator, Optional, Union
+from typing import AsyncGenerator, Any, Optional, Union
 
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
+from starlette.background import BackgroundTask
 
 from agent_graph import AgentState, build_agent_graph
 from hydra_router import HydraRouter
 from learning_engine import LearningEngine
 from memory_store import EpisodicMemoryStore
-from mutation_engine import MutationEngine
+from mutation_engine import LedgerCorruptError, MutationEngine
 from schemas import ChatRequest, HealthResponse
 from security import (
     ConcurrencyLimiter,
@@ -46,6 +47,42 @@ def _is_trust_proxy_enabled() -> bool:
 def format_sse(event_type: str, content: str) -> str:
     payload = json.dumps({"type": event_type, "content": content})
     return f"data: {payload}\n\n"
+
+
+def _make_initial_agent_state(message: str, max_iterations: int, target_file: Optional[str]) -> AgentState:
+    return {
+        "task": message,
+        "memory_context": [],
+        "learned_rules": [],
+        "web_context": "",
+        "source_urls": [],
+        "plan": [],
+        "generated_code": "",
+        "target_file": target_file,
+        "query": None,
+        "url": None,
+        "tool_name": None,
+        "tool_description": None,
+        "pending_mutation_id": None,
+        "pending_code_sha256": None,
+        "action": "",
+        "execution_output": "",
+        "exit_code": 0,
+        "traceback": "",
+        "critique": "",
+        "iteration_count": 0,
+        "max_iterations": max_iterations,
+        "status": "init",
+        "final_response": "",
+        "actor_raw": "",
+        "started_at": time.monotonic(),
+        "tokens_used": 0,
+        "last_actor_provider": None,
+        "state_history": [],
+        "fault_history": [],
+        "stagnation_count": 0,
+        "halt_reason": "",
+    }
 
 
 def create_app() -> FastAPI:
@@ -173,15 +210,22 @@ def create_app() -> FastAPI:
 
     @application.get("/mutations", dependencies=[Depends(require_auth)])
     async def list_mutations():
+        try:
+            mutations = mutation_engine._load_ledger()
+        except LedgerCorruptError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
         return {
             "allow_live_mutations": mutation_engine.is_live_mutations_enabled(),
             "snapshots_count": mutation_engine.snapshots_count(),
-            "mutations": mutation_engine._load_ledger(),
+            "mutations": mutations,
         }
 
     @application.post("/mutations/rollback", dependencies=[Depends(require_auth)])
     async def rollback_latest_mutation():
-        result = mutation_engine.rollback_latest()
+        try:
+            result = mutation_engine.rollback_latest()
+        except LedgerCorruptError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
         if not result.get("ok"):
             raise HTTPException(status_code=404, detail=str(result.get("error", "No rollback available.")))
         return result
@@ -193,7 +237,11 @@ def create_app() -> FastAPI:
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Live mutations are disabled (ALLOW_LIVE_MUTATIONS=false).",
             )
-        ledger = mutation_engine._load_ledger()
+        try:
+            ledger = mutation_engine._load_ledger()
+        except LedgerCorruptError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
         rec = next((r for r in ledger if r.get("mutation_id") == mutation_id), None)
         if not rec:
             raise HTTPException(status_code=404, detail=f"Mutation '{mutation_id}' not found.")
@@ -202,28 +250,26 @@ def create_app() -> FastAPI:
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Staged mutation lacks verified Critic approval.",
             )
-        result = mutation_engine.apply_mutation(mutation_id, critic_approved=True)
+        result = mutation_engine.apply_mutation(
+            mutation_id,
+            critic_approved=True,
+            expected_code_sha256=rec.get("code_sha256"),
+        )
         if not result.get("ok"):
             raise HTTPException(status_code=400, detail=str(result.get("error", "Failed to apply mutation.")))
         return result
 
     @application.post("/mutations/{mutation_id}/rollback", dependencies=[Depends(require_auth)])
     async def rollback_specific_mutation(mutation_id: str):
-        ledger = mutation_engine._load_ledger()
-        rec = next((r for r in ledger if r.get("mutation_id") == mutation_id), None)
-        if not rec:
-            raise HTTPException(status_code=404, detail=f"Mutation '{mutation_id}' not found.")
-        rel = str(rec.get("target_file", ""))
-        base_real = os.path.realpath(mutation_engine.base_dir)
-        target_real = os.path.realpath(os.path.join(base_real, rel))
-        if os.path.commonpath([base_real, target_real]) != base_real or target_real == base_real:
-            raise HTTPException(status_code=403, detail="Rollback target escapes workspace containment.")
-        restored = mutation_engine._restore_from_snapshot(target_real, rec.get("snapshot_path"))
-        if not restored:
-            raise HTTPException(status_code=400, detail="Snapshot missing for rollback.")
-        rec["status"] = "rolled_back"
-        mutation_engine._save_ledger(ledger)
-        return {"ok": True, "mutation_id": mutation_id, "target_file": rel, "status": "rolled_back"}
+        try:
+            result = mutation_engine.rollback_mutation(mutation_id)
+        except LedgerCorruptError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        if not result.get("ok"):
+            err = str(result.get("error", "Rollback failed."))
+            code = 404 if "not found" in err.lower() else 400
+            raise HTTPException(status_code=code, detail=err)
+        return result
 
     @application.get("/queue", dependencies=[Depends(require_auth)])
     async def get_offline_queue():
@@ -234,17 +280,26 @@ def create_app() -> FastAPI:
 
     @application.post("/queue/flush", dependencies=[Depends(require_auth)])
     async def flush_offline_queue():
-        pending = router.queue.list_pending()
+        max_items = parse_positive_int(os.getenv("RA_ONE_FLUSH_MAX_ITEMS"), default=10, minimum=1, maximum=50)
+        flush_deadline = time.monotonic() + float(parse_positive_int(os.getenv("RA_ONE_FLUSH_TIMEOUT_SECONDS"), default=60, minimum=5, maximum=300))
+        max_attempts = parse_positive_int(os.getenv("RA_ONE_QUEUE_MAX_ATTEMPTS"), default=3, minimum=1, maximum=10)
+
+        pending = router.queue.list_pending(limit=max_items)
         results: list[dict[str, Any]] = []
 
         async def noop_emit(_event_type: str, _content: str) -> None:
             return None
 
         for item in pending:
+            if time.monotonic() >= flush_deadline:
+                results.append({"id": int(item.get("id", 0)), "status": "deferred_timeout"})
+                break
+
             item_id = int(item.get("id", 0))
             task_text = str(item.get("task", ""))
             if not task_text:
                 continue
+
             compiled_graph = build_agent_graph(
                 router=router,
                 memory=memory_store,
@@ -253,41 +308,22 @@ def create_app() -> FastAPI:
                 mutation_engine=mutation_engine,
                 learning_engine=learning_engine,
             )
-            initial_state: AgentState = {
-                "task": task_text,
-                "memory_context": [],
-                "learned_rules": [],
-                "web_context": "",
-                "source_urls": [],
-                "plan": [],
-                "generated_code": "",
-                "target_file": None,
-                "query": None,
-                "url": None,
-                "tool_name": None,
-                "tool_description": None,
-                "pending_mutation_id": None,
-                "action": "",
-                "execution_output": "",
-                "exit_code": 0,
-                "traceback": "",
-                "critique": "",
-                "iteration_count": 0,
-                "max_iterations": 5,
-                "status": "init",
-                "final_response": "",
-                "actor_raw": "",
-            }
+            initial_state = _make_initial_agent_state(task_text, max_iterations=5, target_file=None)
             try:
                 final_state = await compiled_graph.ainvoke(initial_state)
                 final_status = str(final_state.get("status", "failed"))
-                if final_status != "queued":
+                if final_status == "verified":
                     router.queue.mark_flushed(item_id)
-                results.append({"id": item_id, "status": final_status})
+                    results.append({"id": item_id, "status": "verified"})
+                else:
+                    reason = str(final_state.get("critique") or final_state.get("traceback") or final_status)
+                    next_q_status = router.queue.record_attempt(item_id, reason, max_attempts=max_attempts)
+                    results.append({"id": item_id, "status": final_status, "queue_status": next_q_status})
             except Exception as exc:
-                results.append({"id": item_id, "status": "failed", "error": str(exc)})
+                next_q_status = router.queue.record_attempt(item_id, str(exc), max_attempts=max_attempts)
+                results.append({"id": item_id, "status": "failed", "queue_status": next_q_status, "error": str(exc)[:200]})
 
-        flushed_count = sum(1 for r in results if r.get("status") not in ("queued", "failed"))
+        flushed_count = sum(1 for r in results if r.get("status") == "verified")
         return {"flushed": flushed_count, "results": results}
 
     @application.post("/chat", dependencies=[Depends(require_auth)])
@@ -298,6 +334,14 @@ def create_app() -> FastAPI:
                 detail="Concurrent /chat capacity exceeded. Retry shortly.",
                 headers={"Retry-After": "5"},
             )
+
+        slot_released = False
+
+        def release_slot_once() -> None:
+            nonlocal slot_released
+            if not slot_released:
+                slot_released = True
+                chat_limiter.release()
 
         async def event_stream() -> AsyncGenerator[str, None]:
             queue: asyncio.Queue[tuple[str, str]] = asyncio.Queue()
@@ -318,38 +362,23 @@ def create_app() -> FastAPI:
                         learning_engine=learning_engine,
                     )
 
-                    initial_state: AgentState = {
-                        "task": request.message,
-                        "memory_context": [],
-                        "learned_rules": [],
-                        "web_context": "",
-                        "source_urls": [],
-                        "plan": [],
-                        "generated_code": "",
-                        "target_file": request.target_file,
-                        "query": None,
-                        "url": None,
-                        "tool_name": None,
-                        "tool_description": None,
-                        "pending_mutation_id": None,
-                        "action": "",
-                        "execution_output": "",
-                        "exit_code": 0,
-                        "traceback": "",
-                        "critique": "",
-                        "iteration_count": 0,
-                        "max_iterations": request.max_iterations,
-                        "status": "init",
-                        "final_response": "",
-                        "actor_raw": "",
-                    }
+                    initial_state = _make_initial_agent_state(
+                        request.message,
+                        max_iterations=request.max_iterations,
+                        target_file=request.target_file,
+                    )
 
                     final_state = await compiled_graph.ainvoke(initial_state)
                     if final_state.get("status") in ("verified", "approved"):
                         output_msg = final_state.get("final_response") or final_state.get("execution_output") or "Verified."
                         await emit("final", output_msg)
                     else:
-                        summary = final_state.get("critique") or final_state.get("traceback") or "Max iterations reached."
+                        summary = (
+                            final_state.get("halt_reason")
+                            or final_state.get("critique")
+                            or final_state.get("traceback")
+                            or "Max iterations reached."
+                        )
                         await emit(
                             "error",
                             f"[CIRCUIT BREAKER] Loop halted after {final_state.get('iteration_count', 0)} iterations: {summary}",
@@ -377,12 +406,16 @@ def create_app() -> FastAPI:
             finally:
                 if not task.done():
                     task.cancel()
-                chat_limiter.release()
+                release_slot_once()
 
         try:
-            return StreamingResponse(event_stream(), media_type="text/event-stream")
+            return StreamingResponse(
+                event_stream(),
+                media_type="text/event-stream",
+                background=BackgroundTask(release_slot_once),
+            )
         except Exception:
-            chat_limiter.release()
+            release_slot_once()
             raise
 
     return application

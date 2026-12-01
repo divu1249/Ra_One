@@ -7,7 +7,7 @@ import socket
 import time
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Optional
-from urllib.parse import quote_plus, unquote, urlparse, urljoin
+from urllib.parse import quote_plus, unquote, urlparse, urljoin, urlunparse
 
 try:
     import httpx  # type: ignore
@@ -20,16 +20,25 @@ except ImportError:
     BeautifulSoup = None  # type: ignore
 
 try:
-    from duckduckgo_search import DDGS  # type: ignore
+    from ddgs import DDGS  # type: ignore
 except ImportError:
-    DDGS = None  # type: ignore
+    try:
+        from duckduckgo_search import DDGS  # type: ignore
+    except ImportError:
+        DDGS = None  # type: ignore
 
 
 TelemetryFn = Callable[[str, str], Awaitable[None]]
 
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024  # 2MB strict cap
 DEFAULT_TIMEOUT_SECONDS = 12.0
+MAX_FETCH_WALL_SECONDS = 25.0
+MAX_REDIRECT_HOPS = 5
 MAX_CONTEXT_CHARS = 6000
+
+CGNAT_NETWORK = ipaddress.IPv4Network("100.64.0.0/10")
+NAT64_WELL_KNOWN = ipaddress.IPv6Network("64:ff9b::/96")
+NAT64_LOCAL = ipaddress.IPv6Network("64:ff9b:1::/48")
 
 USER_AGENTS = [
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
@@ -68,61 +77,160 @@ class ScrapeResult:
     error: str = ""
 
 
-def _is_forbidden_ip(ip_str: str) -> bool:
+def parse_ip_literal(hostname: str) -> Optional[ipaddress.IPv4Address | ipaddress.IPv6Address]:
+    """Parse standard, bracketed IPv6, decimal integer, hex, octal, and short IPv4 literals."""
+    clean = hostname.strip().strip("[]").split("%", 1)[0]
+    if not clean:
+        return None
     try:
-        addr = ipaddress.ip_address(ip_str.split("%")[0])
-        return (
-            addr.is_private
-            or addr.is_loopback
-            or addr.is_link_local
-            or addr.is_multicast
-            or addr.is_reserved
-            or addr.is_unspecified
-        )
+        return ipaddress.ip_address(clean)
     except ValueError:
+        pass
+
+    # Decimal or hex single-integer IPv4 literal (e.g. 2130706433, 0x7f000001)
+    if re.fullmatch(r"0x[0-9a-fA-F]+", clean):
+        try:
+            val = int(clean, 16)
+            if 0 <= val <= 0xFFFFFFFF:
+                return ipaddress.IPv4Address(val)
+        except ValueError:
+            return None
+    if re.fullmatch(r"[0-9]+", clean):
+        try:
+            val = int(clean, 10)
+            if 0 <= val <= 0xFFFFFFFF:
+                return ipaddress.IPv4Address(val)
+        except ValueError:
+            return None
+
+    # Octal / shorthand dotted IPv4 (e.g. 0177.0.0.1, 127.1)
+    if all(part and re.fullmatch(r"(?:0x[0-9a-fA-F]+|[0-9]+)", part) for part in clean.split(".")):
+        try:
+            packed = socket.inet_aton(clean)
+            return ipaddress.IPv4Address(packed)
+        except OSError:
+            return None
+
+    return None
+
+
+def _is_forbidden_ip_obj(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped is not None:
+            return _is_forbidden_ip_obj(addr.ipv4_mapped)
+        if addr.sixtofour is not None and _is_forbidden_ip_obj(addr.sixtofour):
+            return True
+        if addr.teredo is not None:
+            if _is_forbidden_ip_obj(addr.teredo[0]) or _is_forbidden_ip_obj(addr.teredo[1]):
+                return True
+        if addr in NAT64_WELL_KNOWN or addr in NAT64_LOCAL:
+            return True
+    else:
+        if addr in CGNAT_NETWORK:
+            return True
+
+    return (
+        not addr.is_global
+        or addr.is_private
+        or addr.is_loopback
+        or addr.is_link_local
+        or addr.is_multicast
+        or addr.is_reserved
+        or addr.is_unspecified
+    )
+
+
+def _is_forbidden_ip(ip_str: str) -> bool:
+    parsed = parse_ip_literal(ip_str)
+    if parsed is None:
         return True
+    return _is_forbidden_ip_obj(parsed)
 
 
-def validate_public_url(raw_url: str, resolve_dns: bool = True) -> tuple[bool, str]:
-    """Validate URL scheme and guard against SSRF targeting private/loopback/metadata hosts."""
+def _validate_url_syntax_and_literal(raw_url: str) -> tuple[bool, str, str, Optional[str]]:
     trimmed = raw_url.strip()
     if not trimmed:
-        return False, "Empty URL rejected."
+        return False, "Empty URL rejected.", "", None
     parsed = urlparse(trimmed)
     if parsed.scheme not in ("http", "https"):
-        return False, f"Unsupported scheme '{parsed.scheme}'. Only http and https are allowed."
-    hostname = (parsed.hostname or "").strip().lower()
+        return False, f"Unsupported scheme '{parsed.scheme}'. Only http and https are allowed.", "", None
+    if parsed.username or parsed.password:
+        return False, "Embedded URL credentials are not allowed.", "", None
+    hostname = (parsed.hostname or "").strip().rstrip(".").lower()
     if not hostname:
-        return False, "Missing hostname in URL."
+        return False, "Missing hostname in URL.", "", None
     if (
         hostname in BLOCKED_HOSTNAMES
         or hostname.endswith(".local")
         or hostname.endswith(".internal")
         or hostname.endswith(".localhost")
     ):
-        return False, f"SSRF Guard blocked restricted hostname: {hostname}"
+        return False, f"SSRF Guard blocked restricted hostname: {hostname}", "", None
 
-    # Direct IP literal check
+    ip_obj = parse_ip_literal(hostname)
+    if ip_obj is not None:
+        if _is_forbidden_ip_obj(ip_obj):
+            return False, f"SSRF Guard blocked non-public IP: {hostname}", "", None
+        return True, "", hostname, str(ip_obj)
+
+    return True, "", hostname, None
+
+
+async def validate_public_url_async(
+    raw_url: str,
+    resolve_dns: bool = True,
+) -> tuple[bool, str, list[str]]:
+    """Async SSRF URL check using single loop.getaddrinfo DNS resolution and pinned public IPs."""
+    ok, err, hostname, literal_ip = _validate_url_syntax_and_literal(raw_url)
+    if not ok:
+        return False, err, []
+    if literal_ip is not None:
+        return True, "", [literal_ip]
+    if not resolve_dns:
+        return True, "", []
+
+    parsed = urlparse(raw_url.strip())
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    loop = asyncio.get_running_loop()
     try:
-        ipaddress.ip_address(hostname.split("%")[0])
-        if _is_forbidden_ip(hostname):
-            return False, f"SSRF Guard blocked non-public IP: {hostname}"
+        infos = await loop.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        return False, f"DNS resolution failed for {hostname}: {exc}", []
+
+    if not infos:
+        return False, f"DNS resolution returned no records for {hostname}", []
+
+    validated_ips: list[str] = []
+    for info in infos:
+        resolved_ip = str(info[4][0]).split("%", 1)[0]
+        if _is_forbidden_ip(resolved_ip):
+            return False, f"SSRF Guard blocked DNS target resolving to non-public IP ({resolved_ip})", []
+        if resolved_ip not in validated_ips:
+            validated_ips.append(resolved_ip)
+
+    if not validated_ips:
+        return False, f"No valid public IP records resolved for {hostname}", []
+    return True, "", validated_ips
+
+
+def validate_public_url(raw_url: str, resolve_dns: bool = True) -> tuple[bool, str]:
+    """Sync helper for URL/IP validation (prefer validate_public_url_async inside async handlers)."""
+    ok, err, hostname, literal_ip = _validate_url_syntax_and_literal(raw_url)
+    if not ok:
+        return False, err
+    if literal_ip is not None or not resolve_dns:
         return True, ""
-    except ValueError:
-        pass
 
-    if resolve_dns:
-        try:
-            infos = socket.getaddrinfo(hostname, None)
-            if not infos:
-                return False, f"DNS resolution returned no records for {hostname}"
-            for info in infos:
-                resolved_ip = str(info[4][0])
-                if _is_forbidden_ip(resolved_ip):
-                    return False, f"SSRF Guard blocked DNS target resolving to non-public IP ({resolved_ip})"
-        except socket.gaierror as exc:
-            return False, f"DNS resolution failed for {hostname}: {exc}"
-
+    try:
+        infos = socket.getaddrinfo(hostname, None, type=socket.SOCK_STREAM)
+        if not infos:
+            return False, f"DNS resolution returned no records for {hostname}"
+        for info in infos:
+            resolved_ip = str(info[4][0]).split("%", 1)[0]
+            if _is_forbidden_ip(resolved_ip):
+                return False, f"SSRF Guard blocked DNS target resolving to non-public IP ({resolved_ip})"
+    except socket.gaierror as exc:
+        return False, f"DNS resolution failed for {hostname}: {exc}"
     return True, ""
 
 
@@ -160,7 +268,6 @@ def _extract_html_content(raw_html: str, base_url: str) -> tuple[str, str, list[
         lines = [line.strip() for line in text.splitlines() if line.strip()]
         return title, "\n".join(lines), links, code_blocks[:6]
 
-    # Pure-stdlib regex fallback when BeautifulSoup4 is not installed
     title_m = re.search(r"<title[^>]*>([\s\S]*?)</title>", raw_html, re.IGNORECASE)
     if title_m:
         title = html.unescape(re.sub(r"<[^>]+>", "", title_m.group(1))).strip()
@@ -206,8 +313,25 @@ def _looks_like_js_wall(text: str) -> bool:
     return len(text.strip()) < 200 or any(m in lower for m in markers)
 
 
+def build_pinned_request_target(raw_url: str, pinned_ip: str) -> tuple[str, dict[str, str], dict[str, Any]]:
+    """Construct IP-pinned connection target preserving Host header and TLS SNI hostname."""
+    parsed = urlparse(raw_url)
+    orig_host = (parsed.hostname or "").strip()
+    orig_netloc = parsed.netloc
+    ip_host = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
+    port_suffix = f":{parsed.port}" if parsed.port else ""
+    pinned_url = urlunparse(
+        (parsed.scheme, f"{ip_host}{port_suffix}", parsed.path or "/", parsed.params, parsed.query, "")
+    )
+    extra_headers = {"Host": orig_netloc}
+    extensions: dict[str, Any] = {}
+    if parsed.scheme == "https" and orig_host and parse_ip_literal(orig_host) is None:
+        extensions["sni_hostname"] = orig_host
+    return pinned_url, extra_headers, extensions
+
+
 class WebIntelligenceEngine:
-    """Resilient async tiered web search & scraper with SSRF protection and 2MB cap."""
+    """Resilient async tiered web search & scraper with DNS-rebinding pinning and 2MB cap."""
 
     def __init__(self, knowledge_store: Optional[Any] = None) -> None:
         self.knowledge_store = knowledge_store
@@ -222,19 +346,34 @@ class WebIntelligenceEngine:
             "Accept-Language": "en-US,en;q=0.9",
         }
 
+    @staticmethod
+    def is_jina_scraper_enabled() -> bool:
+        return os.getenv("ALLOW_JINA_SCRAPER", "false").strip().lower() == "true"
+
     async def _fetch_limited_bytes(self, url: str) -> tuple[int, str, str]:
         if httpx is None:
             raise RuntimeError("httpx package is not installed in Python environment.")
 
         current_url = url
+        deadline = time.monotonic() + MAX_FETCH_WALL_SECONDS
         async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT_SECONDS, follow_redirects=False) as client:
-            for _hop in range(5):
-                allowed, reason = validate_public_url(current_url, resolve_dns=True)
-                if not allowed:
-                    raise PermissionError(reason)
+            for _hop in range(MAX_REDIRECT_HOPS):
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("Web fetch exceeded total wall-clock budget.")
+
+                allowed, reason, pinned_ips = await validate_public_url_async(current_url, resolve_dns=True)
+                if not allowed or not pinned_ips:
+                    raise PermissionError(reason or "No public IP resolved.")
+
+                pinned_url, pin_headers, extensions = build_pinned_request_target(current_url, pinned_ips[0])
 
                 for attempt in range(3):
-                    async with client.stream("GET", current_url, headers=self._next_headers()) as resp:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("Web fetch exceeded total wall-clock budget.")
+                    req_headers = {**self._next_headers(), **pin_headers}
+                    req = client.build_request("GET", pinned_url, headers=req_headers, extensions=extensions)
+                    resp = await client.send(req, stream=True)
+                    try:
                         if resp.status_code in (301, 302, 303, 307, 308):
                             location = resp.headers.get("location", "").strip()
                             if not location:
@@ -262,6 +401,8 @@ class WebIntelligenceEngine:
                         encoding = resp.encoding or "utf-8"
                         decoded = b"".join(chunks).decode(encoding, errors="replace")
                         return resp.status_code, content_type, decoded
+                    finally:
+                        await resp.aclose()
                 else:
                     raise RuntimeError("Exceeded retry limit on rate-limited response")
 
@@ -281,7 +422,6 @@ class WebIntelligenceEngine:
 
         results: list[SearchResult] = []
 
-        # Primary: DuckDuckGo Search (no API key required)
         if DDGS is not None:
             try:
                 def _run_ddgs() -> list[dict[str, Any]]:
@@ -293,13 +433,12 @@ class WebIntelligenceEngine:
                     href = str(item.get("href") or item.get("url") or "").strip()
                     title = str(item.get("title") or "").strip()
                     body = str(item.get("body") or item.get("snippet") or "").strip()
-                    ok, _ = validate_public_url(href, resolve_dns=False)
+                    ok, _, _ = await validate_public_url_async(href, resolve_dns=False)
                     if ok and title:
                         results.append(SearchResult(title=title, url=href, snippet=body))
             except Exception:
                 results = []
 
-        # Secondary fallback: DuckDuckGo HTML endpoint via httpx
         if not results and httpx is not None:
             try:
                 ddg_url = f"https://html.duckduckgo.com/html/?q={quote_plus(clean_query)}"
@@ -317,13 +456,12 @@ class WebIntelligenceEngine:
                             href = unquote(extracted)
                         title = html.unescape(re.sub(r"<[^>]+>", "", raw_title)).strip()
                         snippet = html.unescape(re.sub(r"<[^>]+>", "", raw_snip)).strip()
-                        ok, _ = validate_public_url(href, resolve_dns=False)
+                        ok, _, _ = await validate_public_url_async(href, resolve_dns=False)
                         if ok and title:
                             results.append(SearchResult(title=title, url=href, snippet=snippet))
             except Exception:
                 pass
 
-        # Optional fallback: Tavily API if configured
         tavily_key = os.getenv("TAVILY_API_KEY", "").strip()
         if not results and tavily_key and httpx is not None:
             try:
@@ -340,7 +478,7 @@ class WebIntelligenceEngine:
                     if resp.status_code == 200:
                         for item in resp.json().get("results", [])[:max_results]:
                             href = str(item.get("url") or "").strip()
-                            ok, _ = validate_public_url(href, resolve_dns=False)
+                            ok, _, _ = await validate_public_url_async(href, resolve_dns=False)
                             if ok:
                                 results.append(
                                     SearchResult(
@@ -362,7 +500,7 @@ class WebIntelligenceEngine:
         on_telemetry: Optional[TelemetryFn] = None,
     ) -> ScrapeResult:
         clean_url = url.strip()
-        allowed, reason = validate_public_url(clean_url, resolve_dns=True)
+        allowed, reason, _ = await validate_public_url_async(clean_url, resolve_dns=True)
         if not allowed:
             if on_telemetry:
                 await on_telemetry("telemetry", f"[WEB] Blocked unsafe URL ({reason})")
@@ -378,7 +516,6 @@ class WebIntelligenceEngine:
                 error=reason,
             )
 
-        # Check offline semantic cache early for quick lookup or offline fallback
         cached_doc = self.knowledge_store.get_by_url(clean_url) if self.knowledge_store else None
 
         if on_telemetry:
@@ -424,36 +561,37 @@ class WebIntelligenceEngine:
         except Exception as exc:
             tier1_failed_reason = str(exc)
 
-        # Tier 2: JS/SPA fallback via r.jina.ai
-        if on_telemetry:
-            await on_telemetry("telemetry", f"[WEB] Tier 2 Jina fallback ({tier1_failed_reason}) for {clean_url}")
-        try:
-            jina_url = f"https://r.jina.ai/{clean_url}"
-            status2, _ctype2, md_body = await self._fetch_limited_bytes(jina_url)
-            if status2 == 200 and len(md_body.strip()) >= 80:
-                bounded_md = md_body.strip()[:MAX_CONTEXT_CHARS]
-                first_line = bounded_md.splitlines()[0].lstrip("# ").strip() if bounded_md.splitlines() else clean_url
-                code_blocks = _extract_markdown_code_blocks(bounded_md)
-                wrapped = wrap_untrusted_web_data(clean_url, bounded_md)
-                if self.knowledge_store:
-                    self.knowledge_store.upsert_document(
+        # Tier 2: Opt-in JS/SPA fallback via r.jina.ai (disabled unless ALLOW_JINA_SCRAPER=true)
+        if self.is_jina_scraper_enabled():
+            if on_telemetry:
+                await on_telemetry("telemetry", f"[WEB] Tier 2 Jina fallback ({tier1_failed_reason}) for {clean_url}")
+            try:
+                jina_url = f"https://r.jina.ai/{clean_url}"
+                status2, _ctype2, md_body = await self._fetch_limited_bytes(jina_url)
+                if status2 == 200 and len(md_body.strip()) >= 80:
+                    bounded_md = md_body.strip()[:MAX_CONTEXT_CHARS]
+                    first_line = bounded_md.splitlines()[0].lstrip("# ").strip() if bounded_md.splitlines() else clean_url
+                    code_blocks = _extract_markdown_code_blocks(bounded_md)
+                    wrapped = wrap_untrusted_web_data(clean_url, bounded_md)
+                    if self.knowledge_store:
+                        self.knowledge_store.upsert_document(
+                            url=clean_url,
+                            title=first_line[:160] or clean_url,
+                            summary=bounded_md[:1800],
+                            code_snippets=code_blocks[:5],
+                        )
+                    return ScrapeResult(
+                        ok=True,
                         url=clean_url,
                         title=first_line[:160] or clean_url,
-                        summary=bounded_md[:1800],
-                        code_snippets=code_blocks[:5],
+                        text=bounded_md,
+                        links=[],
+                        code_blocks=code_blocks,
+                        tier_used="tier2_jina",
+                        wrapped_content=wrapped,
                     )
-                return ScrapeResult(
-                    ok=True,
-                    url=clean_url,
-                    title=first_line[:160] or clean_url,
-                    text=bounded_md,
-                    links=[],
-                    code_blocks=code_blocks,
-                    tier_used="tier2_jina",
-                    wrapped_content=wrapped,
-                )
-        except Exception as exc2:
-            tier1_failed_reason = f"{tier1_failed_reason}; tier2: {exc2}"
+            except Exception as exc2:
+                tier1_failed_reason = f"{tier1_failed_reason}; tier2: {exc2}"
 
         # Tier 3: Offline semantic knowledge cache
         if cached_doc:
@@ -507,7 +645,6 @@ class WebIntelligenceEngine:
                     }
                 )
 
-        # Tier 3 offline knowledge fallback when live search/scrape returned nothing
         if not scraped_docs and self.knowledge_store:
             cached_matches = self.knowledge_store.search(query, top_k=max_urls)
             if cached_matches and on_telemetry:
