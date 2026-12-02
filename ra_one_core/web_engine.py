@@ -8,6 +8,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Optional
 from urllib.parse import quote_plus, unquote, urlparse, urljoin, urlunparse
+from urllib.robotparser import RobotFileParser
 
 try:
     import httpx  # type: ignore
@@ -40,11 +41,9 @@ CGNAT_NETWORK = ipaddress.IPv4Network("100.64.0.0/10")
 NAT64_WELL_KNOWN = ipaddress.IPv6Network("64:ff9b::/96")
 NAT64_LOCAL = ipaddress.IPv6Network("64:ff9b:1::/48")
 
-USER_AGENTS = [
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15",
-    "Mozilla/5.0 (X11; Linux x86_64; rv:127.0) Gecko/20100101 Firefox/127.0",
-]
+DEFAULT_BOT_USER_AGENT = "RaOneResearchBot/2.0 (+https://raone.local/bot)"
+ROBOTS_CACHE_TTL_SECONDS = 600.0
+DEFAULT_MIN_DOMAIN_INTERVAL_SECONDS = 0.75
 
 BLOCKED_HOSTNAMES = {
     "localhost",
@@ -335,13 +334,16 @@ class WebIntelligenceEngine:
 
     def __init__(self, knowledge_store: Optional[Any] = None) -> None:
         self.knowledge_store = knowledge_store
-        self._ua_index = 0
+        self.user_agent = os.getenv("WEB_USER_AGENT", DEFAULT_BOT_USER_AGENT).strip() or DEFAULT_BOT_USER_AGENT
+        self.min_domain_interval = max(
+            0.0, float(os.getenv("WEB_MIN_DOMAIN_INTERVAL_SECONDS", str(DEFAULT_MIN_DOMAIN_INTERVAL_SECONDS)))
+        )
+        self._domain_last_fetch: dict[str, float] = {}
+        self._robots_cache: dict[str, tuple[float, Optional[RobotFileParser]]] = {}
 
     def _next_headers(self) -> dict[str, str]:
-        ua = USER_AGENTS[self._ua_index % len(USER_AGENTS)]
-        self._ua_index += 1
         return {
-            "User-Agent": ua,
+            "User-Agent": self.user_agent,
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,text/plain;q=0.8,*/*;q=0.5",
             "Accept-Language": "en-US,en;q=0.9",
         }
@@ -349,6 +351,54 @@ class WebIntelligenceEngine:
     @staticmethod
     def is_jina_scraper_enabled() -> bool:
         return os.getenv("ALLOW_JINA_SCRAPER", "false").strip().lower() == "true"
+
+    @staticmethod
+    def respects_robots_txt() -> bool:
+        return os.getenv("RESPECT_ROBOTS_TXT", "true").strip().lower() != "false"
+
+    async def _throttle_domain(self, domain: str) -> None:
+        if self.min_domain_interval <= 0 or not domain:
+            return
+        now = time.monotonic()
+        last = self._domain_last_fetch.get(domain, 0.0)
+        wait_s = self.min_domain_interval - (now - last)
+        if wait_s > 0:
+            await asyncio.sleep(min(wait_s, 5.0))
+        self._domain_last_fetch[domain] = time.monotonic()
+
+    async def _check_robots_allowed(self, target_url: str) -> bool:
+        if not self.respects_robots_txt():
+            return True
+        parsed = urlparse(target_url)
+        if not parsed.scheme or not parsed.netloc:
+            return False
+        origin = f"{parsed.scheme}://{parsed.netloc}"
+        now = time.monotonic()
+        cached = self._robots_cache.get(origin)
+        if cached and (now - cached[0]) < ROBOTS_CACHE_TTL_SECONDS:
+            rp = cached[1]
+            return True if rp is None else bool(rp.can_fetch(self.user_agent, target_url))
+
+        robots_url = f"{origin}/robots.txt"
+        rp_obj: Optional[RobotFileParser] = None
+        try:
+            allowed, _, pinned_ips = await validate_public_url_async(robots_url, resolve_dns=True)
+            if allowed and pinned_ips and httpx is not None:
+                pinned_url, pin_headers, extensions = build_pinned_request_target(robots_url, pinned_ips[0])
+                async with httpx.AsyncClient(timeout=4.0, follow_redirects=False) as client:
+                    req = client.build_request(
+                        "GET", pinned_url, headers={**self._next_headers(), **pin_headers}, extensions=extensions
+                    )
+                    resp = await client.send(req)
+                    if resp.status_code == 200 and resp.text:
+                        rp = RobotFileParser()
+                        rp.parse(resp.text.splitlines()[:500])
+                        rp_obj = rp
+        except Exception:
+            rp_obj = None
+
+        self._robots_cache[origin] = (now, rp_obj)
+        return True if rp_obj is None else bool(rp_obj.can_fetch(self.user_agent, target_url))
 
     async def _fetch_limited_bytes(self, url: str) -> tuple[int, str, str]:
         if httpx is None:
@@ -364,6 +414,13 @@ class WebIntelligenceEngine:
                 allowed, reason, pinned_ips = await validate_public_url_async(current_url, resolve_dns=True)
                 if not allowed or not pinned_ips:
                     raise PermissionError(reason or "No public IP resolved.")
+
+                parsed_cur = urlparse(current_url)
+                domain_key = (parsed_cur.hostname or "").lower()
+                await self._throttle_domain(domain_key)
+
+                if domain_key != "r.jina.ai" and not await self._check_robots_allowed(current_url):
+                    raise PermissionError(f"Blocked by robots.txt policy for {current_url}")
 
                 pinned_url, pin_headers, extensions = build_pinned_request_target(current_url, pinned_ips[0])
 
@@ -387,6 +444,8 @@ class WebIntelligenceEngine:
                         chunks: list[bytes] = []
                         total = 0
                         async for chunk in resp.aiter_bytes():
+                            if time.monotonic() >= deadline:
+                                raise TimeoutError("Web fetch exceeded total wall-clock budget during stream read.")
                             remaining = MAX_RESPONSE_BYTES - total
                             if remaining <= 0:
                                 break

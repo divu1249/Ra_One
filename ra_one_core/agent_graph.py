@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import json
 import os
@@ -8,7 +9,7 @@ from typing import Any, Awaitable, Callable, Optional, TypedDict
 from langgraph.graph import END, StateGraph
 from pydantic import ValidationError
 
-from hydra_router import HydraRouter
+from hydra_router import HydraRouter, SensitivityLevel
 from learning_engine import LearningEngine
 from memory_store import EpisodicMemoryStore
 from mutation_engine import MutationEngine, _sha256_text
@@ -265,6 +266,15 @@ def normalize_error_signature(text: str) -> str:
     return hashlib.sha256(last_line[:240].encode("utf-8")).hexdigest()[:16]
 
 
+def _infer_sensitivity(task: str, action: str = "", target_file: Optional[str] = None, code: str = "") -> SensitivityLevel:
+    if action in ("audit_code", "mutate_code"):
+        return "secret"
+    combined = f"{task}\n{target_file or ''}\n{code}".lower()
+    if any(tok in combined for tok in (".env", "api_key", "secret", "token", "password", "credential", "private_key")):
+        return "secret"
+    return "standard"
+
+
 def build_agent_graph(
     router: HydraRouter,
     memory: EpisodicMemoryStore,
@@ -282,8 +292,8 @@ def build_agent_graph(
     web = web_engine or WebIntelligenceEngine(knowledge_store=learn_engine.knowledge)
 
     async def memory_node(state: AgentState) -> dict[str, Any]:
-        recalled = memory.recall(state["task"], top_k=3)
-        learned_rules = learn_engine.knowledge.recall_rules(state["task"], top_k=3)
+        recalled = await memory.recall_async(state["task"], top_k=3)
+        learned_rules = await asyncio.to_thread(learn_engine.knowledge.recall_rules, state["task"], 3)
         if recalled:
             summary = " | ".join(f"{ep['error_signature']}: {ep['winning_strategy'][:90]}" for ep in recalled)
             await emit("memory", f"[MEMORY HIT] Recalled {len(recalled)} episode(s): {summary}")
@@ -325,7 +335,7 @@ def build_agent_graph(
             mem_lines.append(f"- Distilled Rule [{rule.get('task_domain')}]: {rule.get('winning_strategy')}")
         memory_block = "\n".join(mem_lines) if mem_lines else "None"
 
-        tools_block = learn_engine.build_tool_prompt_block()
+        tools_block = await asyncio.to_thread(learn_engine.build_tool_prompt_block)
 
         prompt_parts = [
             f"TASK: {state['task']}",
@@ -344,12 +354,18 @@ def build_agent_graph(
             {"role": "user", "content": "\n\n".join(prompt_parts)},
         ]
 
+        task_sensitivity = _infer_sensitivity(
+            state["task"],
+            action=state.get("action", ""),
+            target_file=state.get("target_file"),
+        )
         completion = await router.complete(
             messages=actor_messages,
             json_mode=False,
             on_telemetry=emit,
             max_tokens=4096,
             role="actor",
+            sensitivity=task_sensitivity,
         )
         tokens_used += completion.tokens_estimated
 
@@ -376,6 +392,7 @@ def build_agent_graph(
                 max_tokens=4096,
                 preferred_provider=completion.provider,
                 role="actor",
+                sensitivity=task_sensitivity,
             )
             tokens_used += repair_completion.tokens_estimated
             raw_content = repair_completion.content
@@ -486,15 +503,45 @@ def build_agent_graph(
             }
 
         if action == "audit_code":
-            target = state.get("target_file") or "main.py"
-            abs_base = os.path.realpath(".")
-            abs_target = os.path.realpath(os.path.join(abs_base, target))
-            if os.path.commonpath([abs_base, abs_target]) != abs_base or not os.path.isfile(abs_target):
+            target = state.get("target_file") or ""
+            if not target.strip():
+                return {
+                    "execution_output": "",
+                    "exit_code": 1,
+                    "traceback": "AuditTargetError: target_file is required for audit_code.",
+                    "status": "executed",
+                }
+            blocked, block_reason = mut_engine.is_audit_blocked_path(target)
+            if blocked:
+                await emit("error", f"[AUDIT BLOCKED] {block_reason}")
+                return {
+                    "execution_output": "",
+                    "exit_code": 1,
+                    "traceback": block_reason,
+                    "status": "executed",
+                }
+            ok_rel, norm_rel, err_rel = mut_engine._normalize_rel(target)
+            if not ok_rel:
+                return {"execution_output": "", "exit_code": 1, "traceback": err_rel, "status": "executed"}
+            contained, abs_target, _ = mut_engine._resolve_contained_path(norm_rel)
+            if not contained or not os.path.isfile(abs_target):
                 return {"execution_output": "", "exit_code": 1, "traceback": f"FileNotFoundError: {target}", "status": "executed"}
-            with open(abs_target, "r", encoding="utf-8") as f:
-                content = f.read()
-            await emit("code", content[:4000])
-            return {"execution_output": content[:4000], "exit_code": 0, "traceback": "", "status": "executed"}
+
+            def _read_text_safe() -> tuple[bool, str]:
+                with open(abs_target, "rb") as f:
+                    raw_bytes = f.read(65536)
+                if b"\x00" in raw_bytes:
+                    return False, f"BinaryFileError: '{norm_rel}' appears to be binary and cannot be audited as source code."
+                try:
+                    return True, raw_bytes.decode("utf-8")
+                except UnicodeDecodeError:
+                    return False, f"BinaryFileError: '{norm_rel}' is not valid UTF-8 source text."
+
+            read_ok, content_or_err = await asyncio.to_thread(_read_text_safe)
+            if not read_ok:
+                return {"execution_output": "", "exit_code": 1, "traceback": content_or_err, "status": "executed"}
+            await emit("code", content_or_err[:4000])
+            return {"execution_output": content_or_err[:4000], "exit_code": 0, "traceback": "", "status": "executed"}
 
         if action == "mutate_code":
             target = state.get("target_file") or "ra_one_core/sandbox_probe.py"
@@ -591,6 +638,12 @@ def build_agent_graph(
 
         actor_prov = state.get("last_actor_provider")
         exclude_for_critic = (actor_prov,) if actor_prov else ()
+        critic_sensitivity = _infer_sensitivity(
+            state["task"],
+            action=state.get("action", ""),
+            target_file=state.get("target_file"),
+            code=generated_code,
+        )
 
         verdict: Optional[CriticVerdict] = None
         last_val_err = ""
@@ -612,6 +665,7 @@ def build_agent_graph(
                 preferred_provider=(critic_provider if attempt == 2 else None),
                 exclude_providers=exclude_for_critic if attempt == 1 else (),
                 role="critic",
+                sensitivity=critic_sensitivity,
             )
             tokens_used += critic_completion.tokens_estimated
             critic_provider = critic_completion.provider
@@ -665,10 +719,10 @@ def build_agent_graph(
             fault_history.append(fault_sig)
 
             if is_cycle:
-                directive = f"CYCLE DETECTED (repeated identical state {state_sig}). Change algorithm/strategy completely instead of repeating prior code. {directive}"
+                directive = f"CYCLE DETECTED (repeated identical state {state_sig}). Change algorithm/strategy completely instead of repeating prior code. {directive}".strip()
                 await emit("telemetry", f"[LOOP GUARD] A->B->A cycle detected ({state_sig}); forcing strategy pivot.")
             if stagnation_count >= 2:
-                directive = f"STAGNATION ESCALATION ({stagnation_count + 1} identical critic faults). Decompose the task or switch verification approach."
+                directive = f"STAGNATION ESCALATION ({stagnation_count + 1} identical critic faults). Decompose the task or switch verification approach. {directive}".strip()
                 await emit("telemetry", "[LOOP GUARD] Stagnation detected; escalating corrective directive.")
 
             final_verdict = CriticVerdict(
@@ -706,14 +760,14 @@ def build_agent_graph(
         if action == "mutate_code" and state.get("pending_mutation_id"):
             mut_id = str(state["pending_mutation_id"])
             expected_sha = state.get("pending_code_sha256")
-            bound = mut_engine.record_critic_approval(mut_id, expected_code_sha256=expected_sha)
+            bound = await asyncio.to_thread(mut_engine.record_critic_approval, mut_id, expected_sha)
             if not bound.get("ok"):
                 err_msg = str(bound.get("error", "Failed to bind critic approval"))
                 await emit("error", f"[MUTATION APPROVAL FAULT] {err_msg}")
                 return {"critique": err_msg, "tokens_used": tokens_used, "status": "rejected"}
 
             if mut_engine.is_live_mutations_enabled():
-                applied = mut_engine.apply_mutation(mut_id, critic_approved=True, expected_code_sha256=expected_sha)
+                applied = await asyncio.to_thread(mut_engine.apply_mutation, mut_id, True, expected_sha)
                 if not applied.get("ok"):
                     err_msg = str(applied.get("error", "Atomic swap failed"))
                     await emit("error", f"[MUTATION ROLLBACK] {err_msg}")
@@ -726,7 +780,7 @@ def build_agent_graph(
                 )
 
         if action == "promote_tool" and state.get("tool_name"):
-            promoted = learn_engine.promote_tool(
+            promoted = await learn_engine.promote_tool_async(
                 tool_name=str(state["tool_name"]),
                 description=str(state.get("tool_description") or state["task"][:120]),
                 code=generated_code,
@@ -763,11 +817,12 @@ def build_agent_graph(
             error_signature=sig,
             winning_strategy=strategy,
         )
-        learn_engine.knowledge.record_rule(
-            task_domain=learn_engine.infer_domain(state["task"]),
-            error_signature=sig,
-            winning_strategy=strategy[:500],
-            source_urls=state.get("source_urls", []),
+        await asyncio.to_thread(
+            learn_engine.knowledge.record_rule,
+            learn_engine.infer_domain(state["task"]),
+            sig,
+            strategy[:500],
+            state.get("source_urls", []),
         )
         await emit("memory", f"[MEMORY WRITE] Episode #{ep['id']} committed ({sig}).")
         return {"status": "verified"}

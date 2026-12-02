@@ -1,3 +1,5 @@
+import ctypes
+import ctypes.util
 import importlib.util
 import os
 import sys
@@ -10,6 +12,7 @@ if CORE_DIR not in sys.path:
 from security import (  # noqa: E402
     ConcurrencyLimiter,
     InMemoryRateLimiter,
+    disable_process_dumpable,
     minimal_health_payload,
     parse_allowed_origins,
     resolve_bind_host,
@@ -86,6 +89,14 @@ class Phase1SecurityTests(unittest.TestCase):
         payload = minimal_health_payload("online")
         self.assertEqual(set(payload.keys()), {"status", "core", "auth_required"})
         self.assertTrue(payload["auth_required"])
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "PR_SET_DUMPABLE is Linux-specific")
+    def test_disable_process_dumpable_sets_non_dumpable_on_linux(self) -> None:
+        self.assertTrue(disable_process_dumpable())
+        libc_name = ctypes.util.find_library("c") or "libc.so.6"
+        libc = ctypes.CDLL(libc_name, use_errno=True)
+        # PR_GET_DUMPABLE == 3
+        self.assertEqual(int(libc.prctl(3, 0, 0, 0, 0)), 0)
 
     @unittest.skipUnless(importlib.util.find_spec("fastapi") is not None, "FastAPI not installed in current container")
     def test_fastapi_routes_enforce_auth_and_live_mutation_gate(self) -> None:

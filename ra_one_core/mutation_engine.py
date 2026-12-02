@@ -1,7 +1,6 @@
 import ast
 import asyncio
 import difflib
-import fcntl
 import hashlib
 import hmac
 import importlib
@@ -18,6 +17,11 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Iterator, Optional
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
 
 from sandbox import run_python_sandbox, run_python_sandbox_async
 
@@ -142,9 +146,9 @@ class MutationEngine:
         if approval_secret is not None:
             self._approval_secret = approval_secret
         else:
-            env_secret = os.getenv("RA_ONE_API_TOKEN", "").strip()
+            env_secret = os.getenv("RA_ONE_APPROVAL_SECRET", "").strip()
             self._approval_secret = (
-                hashlib.sha256(f"raone-mutation-approval:{env_secret}".encode("utf-8")).digest()
+                hashlib.sha256(f"raone-approval-v2:{env_secret}".encode("utf-8")).digest()
                 if env_secret
                 else secrets.token_bytes(32)
             )
@@ -153,6 +157,9 @@ class MutationEngine:
     def _ledger_lock(self) -> Iterator[None]:
         os.makedirs(self.snapshots_dir, exist_ok=True)
         with self._thread_lock:
+            if fcntl is None:
+                yield
+                return
             with open(self._lock_file_path, "a+", encoding="utf-8") as lock_handle:
                 fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
                 try:
@@ -231,25 +238,62 @@ class MutationEngine:
 
         return False, ""
 
+    def is_audit_blocked_path(self, target_file: str) -> tuple[bool, str]:
+        """Denylist for audit_code reads: blocks secrets, kernel internals, DBs, ledgers, and traversal."""
+        ok, rel, err = self._normalize_rel(target_file)
+        if not ok:
+            return True, f"AUDIT ACCESS DENIED: {err}"
+
+        contained, _real_abs, resolved_rel = self._resolve_contained_path(rel)
+        if not contained:
+            return True, f"AUDIT ACCESS DENIED: {resolved_rel}"
+
+        sensitive_exts = (".db", ".sqlite", ".sqlite3", ".bak", ".key", ".pem", ".p12", ".pfx", ".pyc")
+        for cand in (rel.lower(), resolved_rel.lower()):
+            base_name = posixpath.basename(cand)
+            parts = cand.split("/")
+            if (
+                cand in IMMUTABLE_KERNEL_FILES
+                or base_name in IMMUTABLE_BASENAMES
+                or base_name.startswith(".env")
+                or ".raone_snapshots" in parts
+                or ".git" in parts
+                or "data" in parts
+                or cand.startswith("server/")
+                or cand.endswith("/registry.json")
+                or base_name.endswith(sensitive_exts)
+            ):
+                return True, f"AUDIT ACCESS DENIED: Reading '{rel}' is blocked by kernel/secret policy."
+
+        return False, ""
+
     def is_live_mutations_enabled(self) -> bool:
         return os.getenv("ALLOW_LIVE_MUTATIONS", "false").strip().lower() == "true"
 
-    def _sign_approval(self, mutation_id: str, code_sha256: str) -> str:
-        msg = f"{mutation_id}:{code_sha256}".encode("utf-8")
+    def _sign_approval(
+        self,
+        mutation_id: str,
+        target_file: str,
+        base_sha256: str,
+        code_sha256: str,
+    ) -> str:
+        msg = f"{mutation_id}:{target_file}:{base_sha256}:{code_sha256}".encode("utf-8")
         return hmac.new(self._approval_secret, msg, hashlib.sha256).hexdigest()
 
     def _verify_approval(self, rec: dict[str, Any]) -> bool:
         if rec.get("critic_approved") is not True:
             return False
         mut_id = str(rec.get("mutation_id", ""))
+        target_file = str(rec.get("target_file", ""))
+        base_sha = str(rec.get("base_sha256", ""))
         code_sha = str(rec.get("code_sha256", ""))
         proposed = str(rec.get("proposed_code", ""))
         sig = str(rec.get("approval_sig", ""))
-        if not mut_id or not code_sha or not sig:
+        if not mut_id or not target_file or not base_sha or not code_sha or not sig:
             return False
         if not hmac.compare_digest(_sha256_text(proposed), code_sha):
             return False
-        expected_sig = self._sign_approval(mut_id, code_sha)
+        expected_sig = self._sign_approval(mut_id, target_file, base_sha, code_sha)
         return hmac.compare_digest(sig, expected_sig)
 
     @staticmethod
@@ -639,9 +683,11 @@ class MutationEngine:
             if expected_code_sha256 and not hmac.compare_digest(actual_sha, expected_code_sha256):
                 return {"ok": False, "error": "Expected code_sha256 does not match staged code."}
 
+            target_file = str(rec.get("target_file", ""))
+            base_sha = str(rec.get("base_sha256", ""))
             rec["code_sha256"] = actual_sha
             rec["critic_approved"] = True
-            rec["approval_sig"] = self._sign_approval(mutation_id, actual_sha)
+            rec["approval_sig"] = self._sign_approval(mutation_id, target_file, base_sha, actual_sha)
             self._save_ledger_unlocked(ledger)
             return {"ok": True, "mutation_id": mutation_id, "code_sha256": actual_sha}
 

@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import re
@@ -273,6 +274,21 @@ class LearningEngine:
             winning_strategy=f"Promoted reusable tool '{clean_name}' at {rel_path}: {entry['description']}",
         )
         return {"ok": True, "staged_only": False, "tool": entry, "mutation_id": mut_id}
+
+    async def promote_tool_async(
+        self,
+        tool_name: str,
+        description: str,
+        code: str,
+        critic_approved: bool = False,
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            self.promote_tool,
+            tool_name,
+            description,
+            code,
+            critic_approved,
+        )
 
     @staticmethod
     def infer_domain(task: str) -> str:

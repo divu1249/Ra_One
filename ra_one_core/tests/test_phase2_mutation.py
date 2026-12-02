@@ -215,6 +215,62 @@ class Phase2MutationSecurityTests(unittest.TestCase):
         self.assertIsNotNone(listed["load_warning"])
         self.assertEqual(listed["rules_count"], 0)
 
+    def test_approval_secret_independent_of_api_token_and_binds_target_and_base_hash(self) -> None:
+        orig_api = os.environ.get("RA_ONE_API_TOKEN")
+        orig_app = os.environ.get("RA_ONE_APPROVAL_SECRET")
+        try:
+            os.environ["RA_ONE_API_TOKEN"] = "known-api-token"
+            os.environ["RA_ONE_APPROVAL_SECRET"] = "separate-approval-secret"
+            eng = MutationEngine(base_dir=self.base)
+            # Even knowing RA_ONE_API_TOKEN must not allow deriving _approval_secret
+            code = "def f():\n    return 1\nassert f() == 1\n"
+            staged = eng.stage_and_verify("tools/learned/bound_tool.py", code)
+            self.assertTrue(staged["passed"])
+            mut_id = staged["mutation_id"]
+            self.assertTrue(eng.record_critic_approval(mut_id, expected_code_sha256=staged["code_sha256"])["ok"])
+
+            # Tampering target_file or base_sha256 in ledger invalidates HMAC approval
+            ledger = eng._load_ledger()
+            ledger[-1]["target_file"] = "strategies/swapped.py"
+            eng._save_ledger(ledger)
+            tampered_target = eng.apply_mutation(mut_id, critic_approved=True, expected_code_sha256=staged["code_sha256"])
+            self.assertFalse(tampered_target["ok"])
+
+            ledger = eng._load_ledger()
+            ledger[-1]["target_file"] = "tools/learned/bound_tool.py"
+            ledger[-1]["base_sha256"] = "tampered"
+            eng._save_ledger(ledger)
+            tampered_base = eng.apply_mutation(mut_id, critic_approved=True, expected_code_sha256=staged["code_sha256"])
+            self.assertFalse(tampered_base["ok"])
+        finally:
+            if orig_api is None:
+                os.environ.pop("RA_ONE_API_TOKEN", None)
+            else:
+                os.environ["RA_ONE_API_TOKEN"] = orig_api
+            if orig_app is None:
+                os.environ.pop("RA_ONE_APPROVAL_SECRET", None)
+            else:
+                os.environ["RA_ONE_APPROVAL_SECRET"] = orig_app
+
+    def test_audit_blocked_path_denylist(self) -> None:
+        blocked = [
+            ".env",
+            ".raone_snapshots/mutations_ledger.json",
+            "data/ra_one_episodic_memory.db",
+            "data/knowledge_store.json",
+            "main.py",
+            "security.py",
+            "tools/learned/registry.json",
+            "../outside.py",
+        ]
+        for path in blocked:
+            is_blocked, _ = self.engine.is_audit_blocked_path(path)
+            self.assertTrue(is_blocked, f"Expected audit_code denylist to block '{path}'")
+
+        for ok_path in ("tools/learned/helper.py", "strategies/planner.py", "ra_one_terminal/src/App.tsx"):
+            is_blocked, reason = self.engine.is_audit_blocked_path(ok_path)
+            self.assertFalse(is_blocked, f"Expected '{ok_path}' to be auditable, got: {reason}")
+
 
 if __name__ == "__main__":
     unittest.main()

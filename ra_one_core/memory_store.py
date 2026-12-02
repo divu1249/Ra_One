@@ -1,3 +1,6 @@
+import asyncio
+import contextlib
+import logging
 import os
 import re
 import sqlite3
@@ -10,6 +13,9 @@ except ImportError:
     httpx = None  # type: ignore[assignment]
 
 
+logger = logging.getLogger("ra_one.memory")
+
+
 class EpisodicMemoryStore:
     """Pillar 5: Continuous Learning episodic memory (ChromaDB semantic + SQLite primary, Supabase optional)."""
 
@@ -20,35 +26,46 @@ class EpisodicMemoryStore:
         self._init_sqlite()
         self._init_chroma()
 
+    def _connect(self) -> sqlite3.Connection:
+        return sqlite3.connect(self.sqlite_path)
+
     def _init_sqlite(self) -> None:
         parent = os.path.dirname(os.path.abspath(self.sqlite_path))
         if parent:
             os.makedirs(parent, exist_ok=True)
-        with sqlite3.connect(self.sqlite_path) as conn:
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS episodic_memory (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    task_type TEXT NOT NULL,
-                    task_summary TEXT NOT NULL,
-                    error_signature TEXT NOT NULL,
-                    winning_strategy TEXT NOT NULL,
-                    created_at REAL NOT NULL
+        with contextlib.closing(self._connect()) as conn:
+            with conn:
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS episodic_memory (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        task_type TEXT NOT NULL,
+                        task_summary TEXT NOT NULL,
+                        error_signature TEXT NOT NULL,
+                        winning_strategy TEXT NOT NULL,
+                        created_at REAL NOT NULL
+                    )
+                    """
                 )
-                """
-            )
-            conn.commit()
 
     def _init_chroma(self) -> None:
         try:
+            data_dir = os.path.dirname(os.path.abspath(self.sqlite_path)) or os.path.abspath("data")
+            cache_root = os.path.join(data_dir, ".cache")
+            chroma_cache = os.path.join(cache_root, "chroma")
+            os.makedirs(chroma_cache, exist_ok=True)
+            os.environ.setdefault("XDG_CACHE_HOME", cache_root)
+            os.environ.setdefault("CHROMA_CACHE_DIR", chroma_cache)
+
             import chromadb
 
-            chroma_path = os.getenv("RA_ONE_CHROMA_PATH", "data/chroma_memory")
+            chroma_path = os.getenv("RA_ONE_CHROMA_PATH", os.path.join(data_dir, "chroma_memory"))
             os.makedirs(chroma_path, exist_ok=True)
             client = chromadb.PersistentClient(path=chroma_path)
             self._chroma_collection = client.get_or_create_collection(name="ra_one_episodes")
             self.backend = "chromadb"
-        except Exception:
+        except Exception as exc:
+            logger.warning("ChromaDB semantic memory unavailable (%s); using SQLite keyword recall.", exc)
             self._chroma_collection = None
             self.backend = "sqlite"
 
@@ -61,12 +78,12 @@ class EpisodicMemoryStore:
         }
 
     def count(self) -> int:
-        with sqlite3.connect(self.sqlite_path) as conn:
+        with contextlib.closing(self._connect()) as conn:
             row = conn.execute("SELECT COUNT(*) FROM episodic_memory").fetchone()
             return int(row[0]) if row else 0
 
     def list_episodes(self, limit: int = 25) -> list[dict[str, Any]]:
-        with sqlite3.connect(self.sqlite_path) as conn:
+        with contextlib.closing(self._connect()) as conn:
             rows = conn.execute(
                 """
                 SELECT id, task_type, task_summary, error_signature, winning_strategy, created_at
@@ -89,7 +106,7 @@ class EpisodicMemoryStore:
             ]
 
     def _get_episode_by_id(self, ep_id: int) -> dict[str, Any] | None:
-        with sqlite3.connect(self.sqlite_path) as conn:
+        with contextlib.closing(self._connect()) as conn:
             row = conn.execute(
                 """
                 SELECT id, task_type, task_summary, error_signature, winning_strategy, created_at
@@ -108,24 +125,24 @@ class EpisodicMemoryStore:
                 "timestamp": row[5],
             }
 
-    async def record_episode(
+    def _record_local_sync(
         self,
         task_type: str,
         task_summary: str,
         error_signature: str,
         winning_strategy: str,
-    ) -> dict[str, Any]:
-        ts = time.time()
-        with sqlite3.connect(self.sqlite_path) as conn:
-            cur = conn.execute(
-                """
-                INSERT INTO episodic_memory (task_type, task_summary, error_signature, winning_strategy, created_at)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (task_type, task_summary[:300], error_signature[:200], winning_strategy[:800], ts),
-            )
-            conn.commit()
-            ep_id = int(cur.lastrowid or 0)
+        ts: float,
+    ) -> int:
+        with contextlib.closing(self._connect()) as conn:
+            with conn:
+                cur = conn.execute(
+                    """
+                    INSERT INTO episodic_memory (task_type, task_summary, error_signature, winning_strategy, created_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (task_type, task_summary[:300], error_signature[:200], winning_strategy[:800], ts),
+                )
+                ep_id = int(cur.lastrowid or 0)
 
         if self._chroma_collection is not None:
             try:
@@ -141,8 +158,26 @@ class EpisodicMemoryStore:
                         }
                     ],
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("ChromaDB upsert failed for episode %s: %s", ep_id, exc)
+        return ep_id
+
+    async def record_episode(
+        self,
+        task_type: str,
+        task_summary: str,
+        error_signature: str,
+        winning_strategy: str,
+    ) -> dict[str, Any]:
+        ts = time.time()
+        ep_id = await asyncio.to_thread(
+            self._record_local_sync,
+            task_type,
+            task_summary,
+            error_signature,
+            winning_strategy,
+            ts,
+        )
 
         supabase_url = os.getenv("SUPABASE_URL", "").strip()
         supabase_key = os.getenv("SUPABASE_KEY", "").strip()
@@ -164,8 +199,8 @@ class EpisodicMemoryStore:
                             "winning_strategy": winning_strategy[:800],
                         },
                     )
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Supabase episode sync failed: %s", exc)
 
         return {
             "id": ep_id,
@@ -188,7 +223,6 @@ class EpisodicMemoryStore:
 
         results_by_id: dict[int, tuple[float, dict[str, Any]]] = {}
 
-        # Semantic recall from ChromaDB when available
         if self._chroma_collection is not None and query.strip():
             try:
                 total = min(len(episodes), top_k * 2)
@@ -203,10 +237,9 @@ class EpisodicMemoryStore:
                             ep = self._get_episode_by_id(ep_id)
                             if ep is not None:
                                 results_by_id[ep_id] = (max(0.1, 2.0 - dist), ep)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("ChromaDB recall query failed (%s); falling back to SQLite overlap.", exc)
 
-        # Keyword overlap recall from SQLite
         if tokens:
             for ep in episodes:
                 haystack = f"{ep['task_type']} {ep['task_summary']} {ep['error_signature']} {ep['winning_strategy']}".lower()
@@ -223,3 +256,6 @@ class EpisodicMemoryStore:
             reverse=True,
         )
         return [item[1] for item in ranked[:top_k]]
+
+    async def recall_async(self, query: str, top_k: int = 3) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self.recall, query, top_k)

@@ -1,6 +1,9 @@
+import ctypes
+import ctypes.util
 import hashlib
 import hmac
 import os
+import sys
 import threading
 import time
 from collections import defaultdict, deque
@@ -92,6 +95,20 @@ def minimal_health_payload(status: str = "online") -> dict[str, Any]:
         "core": "RA.ONE 2.0 // H.A.R.T.",
         "auth_required": True,
     }
+
+
+def disable_process_dumpable() -> bool:
+    """Set PR_SET_DUMPABLE=0 on Linux so non-root child processes cannot read /proc/<pid>/environ or ptrace."""
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        libc_name = ctypes.util.find_library("c") or "libc.so.6"
+        libc = ctypes.CDLL(libc_name, use_errno=True)
+        pr_set_dumpable = 4
+        rc = int(libc.prctl(pr_set_dumpable, 0, 0, 0, 0))
+        return rc == 0
+    except Exception:
+        return False
 
 
 class InMemoryRateLimiter:

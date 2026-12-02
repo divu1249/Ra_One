@@ -20,6 +20,7 @@ from schemas import ChatRequest, HealthResponse
 from security import (
     ConcurrencyLimiter,
     InMemoryRateLimiter,
+    disable_process_dumpable,
     minimal_health_payload,
     parse_allowed_origins,
     parse_positive_int,
@@ -86,6 +87,7 @@ def _make_initial_agent_state(message: str, max_iterations: int, target_file: Op
 
 
 def create_app() -> FastAPI:
+    disable_process_dumpable()
     allowed_origins = parse_allowed_origins(os.getenv("RA_ONE_ALLOWED_ORIGINS"))
     rate_limit_requests = parse_positive_int(os.getenv("RA_ONE_RATE_LIMIT_REQUESTS"), default=60, minimum=1, maximum=10000)
     rate_limit_window = float(parse_positive_int(os.getenv("RA_ONE_RATE_LIMIT_WINDOW_SECONDS"), default=60, minimum=1, maximum=3600))
@@ -160,9 +162,12 @@ def create_app() -> FastAPI:
         has_healthy = any(p.healthy for p in providers)
         service_status = "online" if active_tier == "TIER_0" else ("degraded" if has_healthy else "degraded")
 
-        tools = learning_engine.list_learned_tools()
-        knowledge_summary = learning_engine.knowledge.list_all()
+        tools = await asyncio.to_thread(learning_engine.list_learned_tools)
+        knowledge_summary = await asyncio.to_thread(learning_engine.knowledge.list_all)
         docs_count = int(knowledge_summary.get("documents_count", 0))
+        mem_status = await asyncio.to_thread(memory_store.status)
+        queue_depth = await asyncio.to_thread(router.queue.pending_count)
+        snaps_count = await asyncio.to_thread(mutation_engine.snapshots_count)
 
         return HealthResponse(
             status=service_status,  # type: ignore[arg-type]
@@ -171,19 +176,19 @@ def create_app() -> FastAPI:
             active_provider=router.active_provider,
             uptime_seconds=round(time.time() - START_TIME, 2),
             providers=providers,
-            episodic_memory=memory_store.status(),
+            episodic_memory=mem_status,
             sandbox={
                 "ready": True,
                 "python_executable": sys.executable,
                 "timeout_seconds": int(os.getenv("SANDBOX_TIMEOUT_SECONDS", "10")),
             },
-            offline_queue_depth=router.queue.pending_count(),
+            offline_queue_depth=queue_depth,
             web_engine="ready",
             learned_tools=[str(t.get("name", "")) for t in tools if t.get("name")],
             learned_tools_count=len(tools),
             knowledge_docs=docs_count,
             knowledge_docs_count=docs_count,
-            snapshots_count=mutation_engine.snapshots_count(),
+            snapshots_count=snaps_count,
             freellmapi=free_probe["status"],  # type: ignore[arg-type]
             freellmapi_models_available=int(free_probe.get("models_available", 0)),
             last_routed_via=free_probe.get("last_routed_via"),
@@ -191,18 +196,20 @@ def create_app() -> FastAPI:
 
     @application.get("/memory", dependencies=[Depends(require_auth)])
     async def get_episodic_memory():
+        mem_status = await asyncio.to_thread(memory_store.status)
+        episodes = await asyncio.to_thread(memory_store.list_episodes, 30)
         return {
-            "status": memory_store.status(),
-            "episodes": memory_store.list_episodes(limit=30),
+            "status": mem_status,
+            "episodes": episodes,
         }
 
     @application.get("/knowledge", dependencies=[Depends(require_auth)])
     async def get_knowledge_base():
-        return learning_engine.knowledge.list_all()
+        return await asyncio.to_thread(learning_engine.knowledge.list_all)
 
     @application.get("/tools/learned", dependencies=[Depends(require_auth)])
     async def get_learned_tools():
-        tools = learning_engine.list_learned_tools()
+        tools = await asyncio.to_thread(learning_engine.list_learned_tools)
         return {
             "count": len(tools),
             "tools": tools,
@@ -211,19 +218,20 @@ def create_app() -> FastAPI:
     @application.get("/mutations", dependencies=[Depends(require_auth)])
     async def list_mutations():
         try:
-            mutations = mutation_engine._load_ledger()
+            mutations = await asyncio.to_thread(mutation_engine._load_ledger)
         except LedgerCorruptError as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
+        snaps_count = await asyncio.to_thread(mutation_engine.snapshots_count)
         return {
             "allow_live_mutations": mutation_engine.is_live_mutations_enabled(),
-            "snapshots_count": mutation_engine.snapshots_count(),
+            "snapshots_count": snaps_count,
             "mutations": mutations,
         }
 
     @application.post("/mutations/rollback", dependencies=[Depends(require_auth)])
     async def rollback_latest_mutation():
         try:
-            result = mutation_engine.rollback_latest()
+            result = await asyncio.to_thread(mutation_engine.rollback_latest)
         except LedgerCorruptError as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
         if not result.get("ok"):
@@ -238,7 +246,7 @@ def create_app() -> FastAPI:
                 detail="Live mutations are disabled (ALLOW_LIVE_MUTATIONS=false).",
             )
         try:
-            ledger = mutation_engine._load_ledger()
+            ledger = await asyncio.to_thread(mutation_engine._load_ledger)
         except LedgerCorruptError as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -250,10 +258,11 @@ def create_app() -> FastAPI:
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Staged mutation lacks verified Critic approval.",
             )
-        result = mutation_engine.apply_mutation(
+        result = await asyncio.to_thread(
+            mutation_engine.apply_mutation,
             mutation_id,
-            critic_approved=True,
-            expected_code_sha256=rec.get("code_sha256"),
+            True,
+            rec.get("code_sha256"),
         )
         if not result.get("ok"):
             raise HTTPException(status_code=400, detail=str(result.get("error", "Failed to apply mutation.")))
@@ -262,7 +271,7 @@ def create_app() -> FastAPI:
     @application.post("/mutations/{mutation_id}/rollback", dependencies=[Depends(require_auth)])
     async def rollback_specific_mutation(mutation_id: str):
         try:
-            result = mutation_engine.rollback_mutation(mutation_id)
+            result = await asyncio.to_thread(mutation_engine.rollback_mutation, mutation_id)
         except LedgerCorruptError as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
         if not result.get("ok"):
@@ -273,9 +282,11 @@ def create_app() -> FastAPI:
 
     @application.get("/queue", dependencies=[Depends(require_auth)])
     async def get_offline_queue():
+        pending_count = await asyncio.to_thread(router.queue.pending_count)
+        items = await asyncio.to_thread(router.queue.list_pending)
         return {
-            "pending_count": router.queue.pending_count(),
-            "items": router.queue.list_pending(),
+            "pending_count": pending_count,
+            "items": items,
         }
 
     @application.post("/queue/flush", dependencies=[Depends(require_auth)])

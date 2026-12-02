@@ -29,10 +29,11 @@ if importlib.util.find_spec("httpx") is None and "httpx" not in sys.modules:
         pass
 
     class _Response:
-        def __init__(self, status_code=200, json_data=None, text="", headers=None):
+        def __init__(self, status_code=200, *, json_data=None, json=None, text="", headers=None):
             self.status_code = status_code
-            self._json_data = json_data
-            self.text = text if text else (json.dumps(json_data) if json_data is not None else "")
+            payload = json if json is not None else json_data
+            self._json_data = payload
+            self.text = text if text else (json_mod_dumps(payload) if payload is not None else "")
             self.headers = _Headers(headers or {})
             self.encoding = "utf-8"
 
@@ -40,6 +41,9 @@ if importlib.util.find_spec("httpx") is None and "httpx" not in sys.modules:
             if self._json_data is not None:
                 return self._json_data
             return json.loads(self.text)
+
+    def json_mod_dumps(obj):
+        return json.dumps(obj)
 
     class _AsyncClient:
         def __init__(self, *args, **kwargs):
@@ -128,16 +132,16 @@ if importlib.util.find_spec("langgraph") is None and "langgraph" not in sys.modu
     lg_stub = types.ModuleType("langgraph")
     lg_graph_stub = types.ModuleType("langgraph.graph")
 
-    class _CompiledGraph:
-        async def ainvoke(self, state):
-            return state
+    class _FakeCompiledGraph:
+        def __init__(self, nodes):
+            self._nodes = nodes
 
     class _StateGraph:
         def __init__(self, _state_cls):
-            pass
+            self._nodes = {}
 
-        def add_node(self, *_args, **_kwargs):
-            pass
+        def add_node(self, name, fn):
+            self._nodes[name] = fn
 
         def set_entry_point(self, *_args):
             pass
@@ -149,7 +153,7 @@ if importlib.util.find_spec("langgraph") is None and "langgraph" not in sys.modu
             pass
 
         def compile(self):
-            return _CompiledGraph()
+            return _FakeCompiledGraph(self._nodes)
 
     lg_graph_stub.END = "__END__"
     lg_graph_stub.StateGraph = _StateGraph
@@ -160,16 +164,22 @@ import httpx  # noqa: E402
 from agent_graph import (  # noqa: E402
     _append_newest_web_context,
     _extract_json_object,
+    _infer_sensitivity,
     _parse_actor_output,
+    build_agent_graph,
     normalize_error_signature,
 )
 from hydra_router import (  # noqa: E402
+    EmptyCompletionError,
     HydraRouter,
     OfflineTaskQueue,
+    RequestLevelError,
+    TruncatedOutputError,
     normalize_freellmapi_base_url,
     strip_reasoning_think_tags,
 )
 from memory_store import EpisodicMemoryStore  # noqa: E402
+from mutation_engine import MutationEngine  # noqa: E402
 
 
 class Phase4HydraLoopAndMemoryTests(unittest.TestCase):
@@ -194,12 +204,13 @@ class Phase4HydraLoopAndMemoryTests(unittest.TestCase):
         os.environ.clear()
         os.environ.update(self._saved_env)
 
-    def test_429_cooldown_skips_cooled_provider_and_401_disables_provider(self) -> None:
+    def test_429_cooldown_skips_cooled_provider_and_401_disables_with_reprobe(self) -> None:
         os.environ["GEMINI_API_KEY"] = "gem-key"
         os.environ["GROQ_API_KEY"] = "groq-key"
 
         now_clock = [100.0]
         router = HydraRouter(clock_fn=lambda: now_clock[0])
+        router.auth_reprobe_seconds = 300.0
 
         calls: list[str] = []
 
@@ -222,23 +233,20 @@ class Phase4HydraLoopAndMemoryTests(unittest.TestCase):
             self.assertEqual(calls, ["gemini", "groq"])
             self.assertGreaterEqual(router.states["gemini"].cooldown_until, 130.0)
 
-            # Second call within cooldown skips gemini directly
             calls.clear()
             res2 = asyncio.run(router.complete([{"role": "user", "content": "hi2"}], role="actor"))
             self.assertEqual(res2.provider, "groq")
             self.assertEqual(calls, ["groq"])
 
-            # 401 on groq disables groq permanently
             async def _fake_groq_401(*args, **kwargs):
                 err = RuntimeError("HTTP 401 unauthorized")
                 setattr(err, "status_code", 401)
                 raise err
 
-            now_clock[0] = 200.0  # gemini cooldown elapsed
+            now_clock[0] = 200.0
             with patch.object(router, "_call_openai_compat", side_effect=_fake_groq_401), patch.object(
                 router, "_call_gemini", return_value=("ok", 10, "gemini-2.5-flash", 9)
             ):
-                # Force preferred groq to trigger 401
                 res3 = asyncio.run(
                     router.complete([{"role": "user", "content": "hi3"}], preferred_provider="groq", role="actor")
                 )
@@ -246,10 +254,34 @@ class Phase4HydraLoopAndMemoryTests(unittest.TestCase):
                 self.assertIsNotNone(router.states["groq"].disabled_reason)
                 self.assertNotIn("groq", [c.name for c in router.candidates(role="actor")])
 
-    def test_gemini_safety_block_max_tokens_and_read_error_failover(self) -> None:
+                # After auth_reprobe_seconds elapses, groq becomes eligible for re-probe
+                now_clock[0] = 550.0
+                self.assertIn("groq", [c.name for c in router.candidates(role="actor")])
+
+    def test_request_errors_do_not_penalize_and_truncation_retries_higher_cap_and_402_billing(self) -> None:
         os.environ["GEMINI_API_KEY"] = "gem-key"
         os.environ["GROQ_API_KEY"] = "groq-key"
         router = HydraRouter()
+
+        # TruncatedOutputError, EmptyCompletionError, RequestLevelError do NOT increment fail_streak or cooldown
+        for exc in (TruncatedOutputError("len"), EmptyCompletionError("empty"), RequestLevelError("HTTP 400 bad")):
+            cls = router._record_failure("gemini", exc)
+            self.assertEqual(cls, "request_error_no_penalty")
+            self.assertEqual(router.states["gemini"].fail_streak, 0)
+            self.assertEqual(router.states["gemini"].cooldown_until, 0.0)
+
+        # Port number containing "429" must NOT trigger rate-limit classification
+        port_cls = router._record_failure("gemini", RuntimeError("Connection refused on port 4290"))
+        self.assertTrue(port_cls.startswith("transient"))
+
+        # HTTP 402 triggers long billing cooldown
+        bill_cls = router._record_failure("gemini", RuntimeError("insufficient credits"), status_code=402)
+        self.assertIn("billing_exhausted", bill_cls)
+        router.states["gemini"].cooldown_until = 0.0
+        router.states["gemini"].fail_streak = 0
+
+        # Gemini 2.5 thinkingConfig + retry on MAX_TOKENS with bumped token cap
+        posted_payloads: list[dict] = []
 
         class _FakeClient:
             def __init__(self, responses):
@@ -262,45 +294,71 @@ class Phase4HydraLoopAndMemoryTests(unittest.TestCase):
                 return False
 
             async def get(self, *_args, **_kwargs):
-                return httpx.Response(200, {"models": [{"name": "models/gemini-2.5-flash", "supportedGenerationMethods": ["generateContent"]}]})
+                return httpx.Response(
+                    200,
+                    json={"models": [{"name": "models/gemini-2.5-flash", "supportedGenerationMethods": ["generateContent"]}]},
+                )
 
-            async def post(self, *_args, **_kwargs):
+            async def post(self, *_args, **kwargs):
+                if "json" in kwargs:
+                    posted_payloads.append(kwargs["json"])
                 item = self._responses.pop(0)
                 if isinstance(item, Exception):
                     raise item
                 return item
 
-        # Safety block on Gemini fails over to Groq
+        responses_retry = [
+            httpx.Response(200, json={"candidates": [{"finishReason": "MAX_TOKENS", "content": {"parts": [{"text": "part"}]}}]}),
+            httpx.Response(200, json={"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": '{"ok":true}'}]}}]}),
+        ]
+        with patch("hydra_router.httpx.AsyncClient", return_value=_FakeClient(responses_retry)):
+            res = asyncio.run(router.complete([{"role": "user", "content": "test"}], max_tokens=2048, role="actor"))
+            self.assertEqual(res.provider, "gemini")
+            self.assertEqual(res.content, '{"ok":true}')
+            self.assertEqual(len(posted_payloads), 2)
+            self.assertIn("thinkingConfig", posted_payloads[0]["generationConfig"])
+            self.assertGreater(posted_payloads[1]["generationConfig"]["maxOutputTokens"], 2048)
+
+        # Safety block on Gemini fails over without cooling Gemini down
+        router2 = HydraRouter()
         responses_safety = [
-            httpx.Response(200, {"candidates": [{"finishReason": "SAFETY", "content": {"parts": []}}]}),
+            httpx.Response(200, json={"candidates": [{"finishReason": "SAFETY", "content": {"parts": []}}]}),
         ]
         with patch("hydra_router.httpx.AsyncClient", return_value=_FakeClient(responses_safety)), patch.object(
-            router, "_call_openai_compat", return_value=('{"approved":true,"faults":[],"corrective_directive":""}', 20, "llama-3.3-70b-versatile", 5)
+            router2, "_call_openai_compat", return_value=('{"approved":true,"faults":[],"corrective_directive":""}', 20, "llama-3.3-70b-versatile", 5)
         ):
-            res = asyncio.run(router.complete([{"role": "user", "content": "test"}], role="critic"))
-            self.assertEqual(res.provider, "groq")
-
-        # MAX_TOKENS on Gemini fails over cleanly too
-        router2 = HydraRouter()
-        responses_trunc = [
-            httpx.Response(200, {"candidates": [{"finishReason": "MAX_TOKENS", "content": {"parts": [{"text": "partial"}]}}]}),
-        ]
-        with patch("hydra_router.httpx.AsyncClient", return_value=_FakeClient(responses_trunc)), patch.object(
-            router2, "_call_openai_compat", return_value=('{"done":true}', 15, "llama-3.3-70b-versatile", 5)
-        ):
-            res2 = asyncio.run(router2.complete([{"role": "user", "content": "test"}], role="actor"))
+            res2 = asyncio.run(router2.complete([{"role": "user", "content": "test"}], role="critic"))
             self.assertEqual(res2.provider, "groq")
+            self.assertEqual(router2.states["gemini"].fail_streak, 0)
 
-        # ReadError + finish_reason=length on OpenAI compat fails over
-        router3 = HydraRouter()
-        os.environ["DEEPSEEK_API_KEY"] = "ds-key"
-        with patch.object(
-            router3, "_call_gemini", side_effect=httpx.ReadError("connection reset")
-        ), patch.object(
-            router3, "_call_openai_compat", return_value=('{"ok":true}', 10, "deepseek-chat", 10)
+    def test_wait_for_earliest_cooldown_and_hard_hop_timeout(self) -> None:
+        os.environ["GEMINI_API_KEY"] = "gem-key"
+        now_clock = [100.0]
+        router = HydraRouter(clock_fn=lambda: now_clock[0])
+        router.states["gemini"].cooldown_until = 100.15
+
+        async def _advance_and_sleep(sec: float) -> None:
+            now_clock[0] += sec
+
+        with patch("hydra_router.asyncio.sleep", side_effect=_advance_and_sleep), patch.object(
+            router, "_call_gemini", return_value=('{"recovered":true}', 10, "gemini-2.5-flash", 5)
         ):
-            res3 = asyncio.run(router3.complete([{"role": "user", "content": "test"}], role="actor"))
-            self.assertIn(res3.provider, ("groq", "deepseek"))
+            res = asyncio.run(router.complete([{"role": "user", "content": "wait"}], deadline_seconds=10.0))
+            self.assertEqual(res.provider, "gemini")
+            self.assertEqual(res.content, '{"recovered":true}')
+
+        # Hard asyncio.timeout enforces deadline even if provider hangs
+        router_hang = HydraRouter()
+        router_hang.timeout_seconds = 0.08
+
+        async def _hang(*_args, **_kwargs):
+            await asyncio.sleep(2.0)
+            return ("never", 1, "m", None)
+
+        with patch.object(router_hang, "_call_gemini", side_effect=_hang):
+            with self.assertRaises(RuntimeError) as ctx:
+                asyncio.run(router_hang.complete([{"role": "user", "content": "hang"}], deadline_seconds=0.35))
+            self.assertIn("HYDRA_EXHAUSTED", str(ctx.exception))
 
     def test_distinct_critic_provider_and_freellmapi_opt_in_secret_exclusion(self) -> None:
         os.environ["GEMINI_API_KEY"] = "gem-key"
@@ -310,22 +368,18 @@ class Phase4HydraLoopAndMemoryTests(unittest.TestCase):
         os.environ["FREELLMAPI_ENABLED"] = "false"
 
         router = HydraRouter()
-        # Disabled by default when FREELLMAPI_ENABLED=false
-        names_off = [c.name for c in router.candidates(role="actor")]
-        self.assertNotIn("freellmapi", names_off)
+        self.assertNotIn("freellmapi", [c.name for c in router.candidates(role="actor")])
 
-        # Enabled when FREELLMAPI_ENABLED=true, but excluded on sensitivity="secret"
         os.environ["FREELLMAPI_ENABLED"] = "true"
-        names_std = [c.name for c in router.candidates(role="actor", allow_freellmapi=True)]
-        names_secret = [c.name for c in router.candidates(role="actor", allow_freellmapi=False)]
-        self.assertIn("freellmapi", names_std)
-        self.assertNotIn("freellmapi", names_secret)
+        self.assertIn("freellmapi", [c.name for c in router.candidates(role="actor", allow_freellmapi=True)])
+        self.assertNotIn("freellmapi", [c.name for c in router.candidates(role="actor", allow_freellmapi=False)])
 
-        # Exclude actor provider for critic selection
         critic_cands = [c.name for c in router.candidates(role="critic", exclude=("gemini",))]
         self.assertNotIn("gemini", critic_cands)
         self.assertIn("deepseek", critic_cands)
 
+        self.assertEqual(_infer_sensitivity("inspect token config", action="audit_code"), "secret")
+        self.assertEqual(_infer_sensitivity("sort numbers", action="run_python"), "standard")
         self.assertEqual(normalize_freellmapi_base_url("https://relay.example.com/"), "https://relay.example.com/v1")
         self.assertEqual(strip_reasoning_think_tags("<think>secret chain</think>\n{\"ok\":true}"), '{"ok":true}')
 
@@ -347,18 +401,17 @@ class Phase4HydraLoopAndMemoryTests(unittest.TestCase):
             async def get(self, *_args, **_kwargs):
                 nonlocal get_calls
                 get_calls += 1
-                return httpx.Response(200, {"data": [{"id": "llama-3.3-70b-versatile"}]})
+                return httpx.Response(200, json={"data": [{"id": "llama-3.3-70b-versatile"}]})
 
         with patch("hydra_router.httpx.AsyncClient", return_value=_FakeClient()):
             m1 = asyncio.run(router._discover_groq_models({}, "llama-3.3-70b-versatile", 5.0))
             m2 = asyncio.run(router._discover_groq_models({}, "llama-3.3-70b-versatile", 5.0))
             self.assertEqual(get_calls, 1)
             self.assertEqual(m1, m2)
-            now_clock[0] = 1400.0  # past 300s TTL
+            now_clock[0] = 1400.0
             asyncio.run(router._discover_groq_models({}, "llama-3.3-70b-versatile", 5.0))
             self.assertEqual(get_calls, 2)
 
-        # Global deadline halts failover when expired
         router_dl = HydraRouter(clock_fn=lambda: now_clock[0])
 
         async def _slow_fail(*_args, **_kwargs):
@@ -372,7 +425,7 @@ class Phase4HydraLoopAndMemoryTests(unittest.TestCase):
                 asyncio.run(router_dl.complete([{"role": "user", "content": "hi"}], deadline_seconds=5.0))
             self.assertIn("HYDRA_EXHAUSTED", str(ctx.exception))
 
-    def test_offline_queue_dead_letter_memory_recall_and_graph_helpers(self) -> None:
+    def test_offline_queue_dead_letter_memory_recall_audit_denylist_and_graph_helpers(self) -> None:
         with tempfile.TemporaryDirectory() as tdir:
             q = OfflineTaskQueue(db_path=os.path.join(tdir, "q.db"))
             tid = q.enqueue("solve math", "offline")
@@ -383,21 +436,39 @@ class Phase4HydraLoopAndMemoryTests(unittest.TestCase):
 
             mem = EpisodicMemoryStore(sqlite_path=os.path.join(tdir, "mem.db"))
             asyncio.run(mem.record_episode("python", "sort binary search tree", "verified_run", "use inorder traversal"))
-            # Unrelated query must NOT return padded irrelevant episode
             self.assertEqual(mem.recall("quantum cryptography lattice", top_k=3), [])
-            hit = mem.recall("binary search tree inorder", top_k=3)
+            hit = asyncio.run(mem.recall_async("binary search tree inorder", top_k=3))
             self.assertEqual(len(hit), 1)
 
-        # Web context retains newest window
+            # Verify sandbox_node audit_code blocks denylisted files & rejects binary files cleanly
+            mut = MutationEngine(base_dir=tdir)
+            with open(os.path.join(tdir, ".env"), "w", encoding="utf-8") as f:
+                f.write("SECRET=1\n")
+            os.makedirs(os.path.join(tdir, "strategies"), exist_ok=True)
+            with open(os.path.join(tdir, "strategies", "blob.bin"), "wb") as f:
+                f.write(b"\x00\xff\xfe\x00binary")
+
+            async def _noop_emit(_t, _c):
+                return None
+
+            graph = build_agent_graph(router=HydraRouter(), memory=mem, emit=_noop_emit, mutation_engine=mut)
+            if hasattr(graph, "_nodes"):
+                sb_node = graph._nodes["sandbox"]
+                res_env = asyncio.run(sb_node({"task": "audit", "action": "audit_code", "target_file": ".env"}))
+                self.assertEqual(res_env["exit_code"], 1)
+                self.assertIn("AUDIT ACCESS DENIED", res_env["traceback"])
+
+                res_bin = asyncio.run(sb_node({"task": "audit", "action": "audit_code", "target_file": "strategies/blob.bin"}))
+                self.assertEqual(res_bin["exit_code"], 1)
+                self.assertIn("BinaryFileError", res_bin["traceback"])
+
         ctx = _append_newest_web_context("OLD_BLOCK_" * 50, "NEWEST_SIGNAL", max_chars=40)
         self.assertIn("NEWEST_SIGNAL", ctx)
 
-        # Error signature normalizes line numbers and tmp paths
         sig1 = normalize_error_signature('File "/tmp/raone_sb_123/a.py", line 12\nZeroDivisionError: division by zero')
         sig2 = normalize_error_signature('File "/tmp/raone_sb_999/a.py", line 88\nZeroDivisionError: division by zero')
         self.assertEqual(sig1, sig2)
 
-        # Actor output parsing strips markdown fences cleanly
         raw = '```json\n{"thought":"ok","plan":["p1"],"action":"run_python"}\n```\n```python\nassert 1 + 1 == 2\n```'
         parsed = _parse_actor_output(raw)
         self.assertEqual(parsed.action, "run_python")

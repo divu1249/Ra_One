@@ -96,9 +96,11 @@ class Phase3SandboxAndWebTests(unittest.TestCase):
 
         class _FakeProc:
             returncode = 0
+            stdout = None
+            stderr = None
 
-            async def communicate(self):
-                return b"DOCKER_OK\n", b""
+            async def wait(self):
+                return 0
 
         async def _fake_exec(*cmd, **kwargs):
             captured["cmd"] = list(cmd)
@@ -196,6 +198,75 @@ class Phase3SandboxAndWebTests(unittest.TestCase):
             self.assertTrue(res_on.ok)
             self.assertEqual(res_on.tier_used, "tier2_jina")
             self.assertTrue(any("r.jina.ai" in u for u in fetched_urls))
+
+    def test_remote_sandbox_runner_and_bubblewrap_backend_and_robots_policy(self) -> None:
+        import sandbox_runner
+
+        async def _run_remote_test() -> None:
+            os.environ["RA_ONE_SANDBOX_SECRET"] = "runner-secret-xyz"
+            server = await asyncio.start_server(sandbox_runner.handle_connection, "127.0.0.1", 0)
+            port = server.sockets[0].getsockname()[1]
+            try:
+                with tempfile.TemporaryDirectory() as tdir:
+                    with open(os.path.join(tdir, "tool_mod.py"), "w", encoding="utf-8") as f:
+                        f.write("def triple(x):\n    return x * 3\n")
+                    bad_backend = sandbox.RemoteSandboxBackend(
+                        endpoint_url=f"http://127.0.0.1:{port}/execute",
+                        shared_secret="wrong-secret",
+                    )
+                    denied = await bad_backend.execute_python("print(1)", timeout_seconds=5, learned_tools_dir=tdir)
+                    self.assertFalse(denied.success)
+                    self.assertIn("401", denied.traceback_text)
+
+                    ok_backend = sandbox.RemoteSandboxBackend(
+                        endpoint_url=f"http://127.0.0.1:{port}/execute",
+                        shared_secret="runner-secret-xyz",
+                    )
+                    res = await ok_backend.execute_python(
+                        "from tools.learned.tool_mod import triple\nassert triple(4) == 12\nprint('REMOTE_OK')\n",
+                        timeout_seconds=5,
+                        learned_tools_dir=tdir,
+                    )
+                    self.assertTrue(res.success, res.traceback_text)
+                    self.assertIn("REMOTE_OK", res.stdout)
+            finally:
+                server.close()
+                await server.wait_closed()
+
+        asyncio.run(_run_remote_test())
+
+        # Bubblewrap flags check
+        captured: dict[str, object] = {}
+
+        class _FakeProc:
+            returncode = 0
+            stdout = None
+            stderr = None
+
+            async def wait(self):
+                return 0
+
+        async def _fake_exec(*cmd, **_kwargs):
+            captured["cmd"] = list(cmd)
+            return _FakeProc()
+
+        bw = sandbox.BubblewrapSandboxBackend()
+        with patch("asyncio.create_subprocess_exec", side_effect=_fake_exec):
+            res_bw = asyncio.run(bw.execute_python("print('bw')", timeout_seconds=5))
+        self.assertTrue(res_bw.success)
+        self.assertIn("--unshare-all", captured["cmd"])
+        self.assertIn("--clearenv", captured["cmd"])
+
+        # Robots.txt disallow blocks scrape
+        from urllib.robotparser import RobotFileParser
+
+        rp = RobotFileParser()
+        rp.parse(["User-agent: *", "Disallow: /private/"])
+        engine = WebIntelligenceEngine()
+        engine._robots_cache["https://example.com"] = (1e12, rp)
+        with patch("web_engine.validate_public_url_async", return_value=(True, "", ["93.184.216.34"])):
+            allowed = asyncio.run(engine._check_robots_allowed("https://example.com/private/secret.html"))
+            self.assertFalse(allowed)
 
 
 if __name__ == "__main__":
