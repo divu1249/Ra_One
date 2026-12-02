@@ -4,6 +4,7 @@
 .git
 .gitignore
 .raone_snapshots/
+.raone_releases/
 data/
 tools/learned/
 strategies/

@@ -52,10 +52,13 @@ class BillingExhaustedError(RuntimeError):
 @dataclass
 class ProviderCapabilities:
     supports_json_mode: bool = True
+    supports_tool_calls: bool = True
+    supports_code_blocks: bool = True
     max_output_tokens: int = 8192
     context_window: int = 128000
     strip_think_tags: bool = False
     allows_secrets: bool = True
+    cost_per_1k_tokens_usd: float = 0.0005
 
 
 @dataclass
@@ -195,6 +198,7 @@ class HydraCompletion:
     tokens_estimated: int
     routed_via: Optional[str] = None
     fallback_attempts: Optional[str] = None
+    cost_usd_estimated: float = 0.0
 
 
 def normalize_freellmapi_base_url(raw_url: str) -> str:
@@ -482,6 +486,9 @@ class HydraRouter:
         exclude: tuple[str, ...] = (),
         preferred_provider: Optional[str] = None,
         allow_freellmapi: bool = True,
+        require_json_mode: bool = False,
+        min_context_tokens: int = 0,
+        require_tools: bool = False,
     ) -> list[ProviderConfig]:
         now = self._now_fn()
         live: list[ProviderConfig] = []
@@ -491,6 +498,12 @@ class HydraRouter:
             if cfg.name in excluded_set:
                 continue
             if not allow_freellmapi and not cfg.capabilities.allows_secrets:
+                continue
+            if require_json_mode and not cfg.capabilities.supports_json_mode:
+                continue
+            if require_tools and not cfg.capabilities.supports_tool_calls:
+                continue
+            if min_context_tokens > 0 and cfg.capabilities.context_window < min_context_tokens:
                 continue
             if not self._is_configured(cfg):
                 continue
@@ -765,6 +778,14 @@ class HydraRouter:
                     model=self._default_model_for_cfg(cfg, "actor"),
                     last_error=st.disabled_reason or st.last_error,
                     last_latency_ms=st.last_latency_ms,
+                    capabilities={
+                        "supports_json_mode": cfg.capabilities.supports_json_mode,
+                        "supports_tool_calls": cfg.capabilities.supports_tool_calls,
+                        "supports_code_blocks": cfg.capabilities.supports_code_blocks,
+                        "context_window": cfg.capabilities.context_window,
+                        "max_output_tokens": cfg.capabilities.max_output_tokens,
+                        "allows_secrets": cfg.capabilities.allows_secrets,
+                    },
                 )
             )
         return statuses
@@ -1102,6 +1123,9 @@ class HydraRouter:
         exclude_providers: tuple[str, ...] = (),
         sensitivity: SensitivityLevel = "standard",
         deadline_seconds: Optional[float] = None,
+        require_json_mode: bool = False,
+        min_context_tokens: int = 0,
+        require_tools: bool = False,
     ) -> HydraCompletion:
         errors: list[str] = []
         allow_freellmapi = sensitivity != "secret"
@@ -1124,7 +1148,18 @@ class HydraRouter:
                 exclude=effective_exclude,
                 preferred_provider=preferred_provider,
                 allow_freellmapi=allow_freellmapi,
+                require_json_mode=require_json_mode,
+                min_context_tokens=min_context_tokens,
+                require_tools=require_tools,
             )
+            if not ordered_cfgs and (require_json_mode or min_context_tokens > 0 or require_tools):
+                # Fallback gracefully to capable available pool if strict capability filter empties candidates
+                ordered_cfgs = self.candidates(
+                    role=role,
+                    exclude=effective_exclude,
+                    preferred_provider=preferred_provider,
+                    allow_freellmapi=allow_freellmapi,
+                )
             if not ordered_cfgs and exclude_providers and not attempted_names:
                 ordered_cfgs = self.candidates(
                     role=role,
@@ -1192,6 +1227,7 @@ class HydraRouter:
 
                 latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
                 self._record_success(cfg.name, cfg.tier, latency_ms, remaining_reqs)
+                cost_est = round((float(tokens) / 1000.0) * cfg.capabilities.cost_per_1k_tokens_usd, 6)
 
                 if on_telemetry:
                     if cfg.kind == "freellmapi" and routed_via:
@@ -1219,6 +1255,7 @@ class HydraRouter:
                     tokens_estimated=tokens,
                     routed_via=routed_via,
                     fallback_attempts=fallback_attempts,
+                    cost_usd_estimated=cost_est,
                 )
             except asyncio.CancelledError:
                 raise

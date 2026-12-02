@@ -88,8 +88,41 @@ if importlib.util.find_spec("pydantic") is None and "pydantic" not in sys.module
             return fn
         return _deco
 
+    import sys as _sys_mod
+    import typing as _typing
+
+    def _coerce_field_value(annotation, val):
+        if val is None or annotation is None:
+            return val
+        origin = _typing.get_origin(annotation)
+        args = _typing.get_args(annotation)
+        if origin is _typing.Union:
+            non_none = [a for a in args if a is not type(None)]
+            if len(non_none) == 1:
+                return _coerce_field_value(non_none[0], val)
+        if origin is list and args and isinstance(val, list):
+            return [_coerce_field_value(args[0], item) for item in val]
+        if isinstance(annotation, type) and issubclass(annotation, _BaseModel) and isinstance(val, dict):
+            return annotation.model_validate(val)
+        return val
+
+    def _dump_value(val):
+        if isinstance(val, _BaseModel):
+            return val.model_dump()
+        if isinstance(val, list):
+            return [_dump_value(v) for v in val]
+        if isinstance(val, dict):
+            return {k: _dump_value(v) for k, v in val.items()}
+        return val
+
     class _BaseModel:
         def __init__(self, **kwargs):
+            cls_mod = _sys_mod.modules.get(self.__class__.__module__)
+            globalns = vars(cls_mod) if cls_mod is not None else {}
+            try:
+                resolved_hints = _typing.get_type_hints(self.__class__, globalns=globalns)
+            except Exception:
+                resolved_hints = getattr(self.__class__, "__annotations__", {})
             annotations = getattr(self.__class__, "__annotations__", {})
             for name in annotations:
                 if name in kwargs:
@@ -107,13 +140,19 @@ if importlib.util.find_spec("pydantic") is None and "pydantic" not in sys.module
                         val = attr
                     else:
                         raise _ValidationError(f"Missing required field: {name}")
+                val = _coerce_field_value(resolved_hints.get(name, annotations.get(name)), val)
                 setattr(self, name, val)
             for name, attr in self.__class__.__dict__.items():
                 if callable(attr) and getattr(attr, "_is_model_validator", False):
                     attr(self)
 
+        def model_dump(self):
+            return {name: _dump_value(getattr(self, name)) for name in getattr(self.__class__, "__annotations__", {})}
+
         @classmethod
         def model_validate(cls, data):
+            if isinstance(data, cls):
+                return data
             if not isinstance(data, dict):
                 raise _ValidationError("Expected dict")
             return cls(**data)
@@ -133,27 +172,52 @@ if importlib.util.find_spec("langgraph") is None and "langgraph" not in sys.modu
     lg_graph_stub = types.ModuleType("langgraph.graph")
 
     class _FakeCompiledGraph:
-        def __init__(self, nodes):
+        def __init__(self, nodes, entry, edges, cond_edges):
             self._nodes = nodes
+            self._entry = entry
+            self._edges = edges
+            self._cond_edges = cond_edges
+
+        async def ainvoke(self, initial_state):
+            state = dict(initial_state)
+            cur = self._entry
+            steps = 0
+            while cur and cur != "__END__":
+                steps += 1
+                if steps > 100:
+                    raise RuntimeError("FakeCompiledGraph exceeded 100 transitions")
+                update = await self._nodes[cur](state)
+                if isinstance(update, dict):
+                    state.update(update)
+                if cur in self._cond_edges:
+                    router_fn, mapping = self._cond_edges[cur]
+                    branch = router_fn(state)
+                    cur = mapping.get(branch, "__END__")
+                else:
+                    cur = self._edges.get(cur, "__END__")
+            return state
 
     class _StateGraph:
         def __init__(self, _state_cls):
             self._nodes = {}
+            self._entry = None
+            self._edges = {}
+            self._cond_edges = {}
 
         def add_node(self, name, fn):
             self._nodes[name] = fn
 
-        def set_entry_point(self, *_args):
-            pass
+        def set_entry_point(self, name):
+            self._entry = name
 
-        def add_edge(self, *_args):
-            pass
+        def add_edge(self, src, dst):
+            self._edges[src] = dst
 
-        def add_conditional_edges(self, *_args, **_kwargs):
-            pass
+        def add_conditional_edges(self, src, router_fn, mapping):
+            self._cond_edges[src] = (router_fn, mapping)
 
         def compile(self):
-            return _FakeCompiledGraph(self._nodes)
+            return _FakeCompiledGraph(self._nodes, self._entry, self._edges, self._cond_edges)
 
     lg_graph_stub.END = "__END__"
     lg_graph_stub.StateGraph = _StateGraph

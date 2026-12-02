@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import html
 import ipaddress
 import os
@@ -332,14 +333,38 @@ def build_pinned_request_target(raw_url: str, pinned_ip: str) -> tuple[str, dict
 class WebIntelligenceEngine:
     """Resilient async tiered web search & scraper with DNS-rebinding pinning and 2MB cap."""
 
-    def __init__(self, knowledge_store: Optional[Any] = None) -> None:
+    def __init__(
+        self,
+        knowledge_store: Optional[Any] = None,
+        allowed_domains: Optional[set[str]] = None,
+    ) -> None:
         self.knowledge_store = knowledge_store
         self.user_agent = os.getenv("WEB_USER_AGENT", DEFAULT_BOT_USER_AGENT).strip() or DEFAULT_BOT_USER_AGENT
         self.min_domain_interval = max(
             0.0, float(os.getenv("WEB_MIN_DOMAIN_INTERVAL_SECONDS", str(DEFAULT_MIN_DOMAIN_INTERVAL_SECONDS)))
         )
+        env_domains = {
+            d.strip().lower().lstrip(".")
+            for d in os.getenv("RA_ONE_ALLOWED_NET_DOMAINS", "").split(",")
+            if d.strip()
+        }
+        self.allowed_domains: Optional[set[str]] = (
+            {d.strip().lower().lstrip(".") for d in allowed_domains}
+            if allowed_domains is not None
+            else (env_domains or None)
+        )
         self._domain_last_fetch: dict[str, float] = {}
         self._robots_cache: dict[str, tuple[float, Optional[RobotFileParser]]] = {}
+
+    def _is_domain_allowlisted(self, raw_url: str) -> bool:
+        if not self.allowed_domains:
+            return True
+        host = (urlparse(raw_url).hostname or "").strip().rstrip(".").lower()
+        if not host:
+            return False
+        if host == "r.jina.ai":
+            return True
+        return any(host == d or host.endswith("." + d) for d in self.allowed_domains)
 
     def _next_headers(self) -> dict[str, str]:
         return {
@@ -559,6 +584,21 @@ class WebIntelligenceEngine:
         on_telemetry: Optional[TelemetryFn] = None,
     ) -> ScrapeResult:
         clean_url = url.strip()
+        if not self._is_domain_allowlisted(clean_url):
+            reason = f"Egress domain allowlist blocked URL: {clean_url}"
+            if on_telemetry:
+                await on_telemetry("telemetry", f"[WEB] {reason}")
+            return ScrapeResult(
+                ok=False,
+                url=clean_url,
+                title="",
+                text="",
+                links=[],
+                code_blocks=[],
+                tier_used="blocked",
+                wrapped_content=wrap_untrusted_web_data(clean_url, f"BLOCKED: {reason}"),
+                error=reason,
+            )
         allowed, reason, _ = await validate_public_url_async(clean_url, resolve_dns=True)
         if not allowed:
             if on_telemetry:
@@ -600,11 +640,14 @@ class WebIntelligenceEngine:
                     bounded_text = text[:MAX_CONTEXT_CHARS]
                     wrapped = wrap_untrusted_web_data(clean_url, bounded_text)
                     if self.knowledge_store:
+                        doc_sha = hashlib.sha256(bounded_text.encode("utf-8", errors="replace")).hexdigest()
                         self.knowledge_store.upsert_document(
                             url=clean_url,
                             title=title or clean_url,
                             summary=bounded_text[:1800],
                             code_snippets=code_blocks[:5],
+                            content_sha256=doc_sha,
+                            status="quarantined",
                         )
                     return ScrapeResult(
                         ok=True,
@@ -633,11 +676,14 @@ class WebIntelligenceEngine:
                     code_blocks = _extract_markdown_code_blocks(bounded_md)
                     wrapped = wrap_untrusted_web_data(clean_url, bounded_md)
                     if self.knowledge_store:
+                        doc_sha = hashlib.sha256(bounded_md.encode("utf-8", errors="replace")).hexdigest()
                         self.knowledge_store.upsert_document(
                             url=clean_url,
                             title=first_line[:160] or clean_url,
                             summary=bounded_md[:1800],
                             code_snippets=code_blocks[:5],
+                            content_sha256=doc_sha,
+                            status="quarantined",
                         )
                     return ScrapeResult(
                         ok=True,

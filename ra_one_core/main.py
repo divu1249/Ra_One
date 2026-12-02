@@ -12,6 +12,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.background import BackgroundTask
 
 from agent_graph import AgentState, build_agent_graph
+from checkpoint_store import CheckpointStore
 from hydra_router import HydraRouter
 from learning_engine import LearningEngine
 from memory_store import EpisodicMemoryStore
@@ -29,6 +30,8 @@ from security import (
     resolve_client_ip,
     verify_bearer_token,
 )
+from supervisor import Supervisor, SupervisorConfig
+from tools_policy import PolicyContext, PolicyEngine, ToolRegistry
 from web_engine import WebIntelligenceEngine
 
 
@@ -50,20 +53,30 @@ def format_sse(event_type: str, content: str) -> str:
     return f"data: {payload}\n\n"
 
 
-def _make_initial_agent_state(message: str, max_iterations: int, target_file: Optional[str]) -> AgentState:
+def _make_initial_agent_state(
+    message: str,
+    max_iterations: int,
+    target_file: Optional[str],
+    run_id: str = "",
+) -> AgentState:
     return {
+        "run_id": run_id,
         "task": message,
         "memory_context": [],
         "learned_rules": [],
         "web_context": "",
         "source_urls": [],
+        "messages_history": [],
         "plan": [],
+        "current_step_index": 0,
         "generated_code": "",
         "target_file": target_file,
         "query": None,
         "url": None,
         "tool_name": None,
         "tool_description": None,
+        "tool_args": {},
+        "proposed_verifier": None,
         "pending_mutation_id": None,
         "pending_code_sha256": None,
         "action": "",
@@ -74,14 +87,21 @@ def _make_initial_agent_state(message: str, max_iterations: int, target_file: Op
         "iteration_count": 0,
         "max_iterations": max_iterations,
         "status": "init",
+        "outcome": "done",
+        "confidence": "high",
         "final_response": "",
         "actor_raw": "",
         "started_at": time.monotonic(),
+        "elapsed_seconds_offset": 0.0,
         "tokens_used": 0,
+        "cost_usd": 0.0,
         "last_actor_provider": None,
+        "exclude_next_actor_provider": None,
         "state_history": [],
         "fault_history": [],
         "stagnation_count": 0,
+        "escalation_stage": 0,
+        "verifier_details": [],
         "halt_reason": "",
     }
 
@@ -112,12 +132,19 @@ def create_app() -> FastAPI:
     mutation_engine = MutationEngine()
     learning_engine = LearningEngine(mutation_engine=mutation_engine)
     web_engine = WebIntelligenceEngine(knowledge_store=learning_engine.knowledge)
+    checkpoint_store = CheckpointStore()
+    tool_registry = ToolRegistry()
+    policy_engine = PolicyEngine(registry=tool_registry)
+    supervisor = Supervisor(config=SupervisorConfig())
 
     application.state.router = router
     application.state.memory_store = memory_store
     application.state.mutation_engine = mutation_engine
     application.state.learning_engine = learning_engine
     application.state.web_engine = web_engine
+    application.state.checkpoint_store = checkpoint_store
+    application.state.policy_engine = policy_engine
+    application.state.supervisor = supervisor
     application.state.rate_limiter = rate_limiter
     application.state.chat_limiter = chat_limiter
 
@@ -165,9 +192,12 @@ def create_app() -> FastAPI:
         tools = await asyncio.to_thread(learning_engine.list_learned_tools)
         knowledge_summary = await asyncio.to_thread(learning_engine.knowledge.list_all)
         docs_count = int(knowledge_summary.get("documents_count", 0))
+        q_count = int(knowledge_summary.get("quarantined_rules_count", 0))
+        p_count = int(knowledge_summary.get("promoted_rules_count", 0))
         mem_status = await asyncio.to_thread(memory_store.status)
         queue_depth = await asyncio.to_thread(router.queue.pending_count)
         snaps_count = await asyncio.to_thread(mutation_engine.snapshots_count)
+        active_runs = await asyncio.to_thread(checkpoint_store.active_count)
 
         return HealthResponse(
             status=service_status,  # type: ignore[arg-type]
@@ -192,6 +222,9 @@ def create_app() -> FastAPI:
             freellmapi=free_probe["status"],  # type: ignore[arg-type]
             freellmapi_models_available=int(free_probe.get("models_available", 0)),
             last_routed_via=free_probe.get("last_routed_via"),
+            quarantined_rules_count=q_count,
+            promoted_rules_count=p_count,
+            active_runs_count=active_runs,
         )
 
     @application.get("/memory", dependencies=[Depends(require_auth)])
@@ -207,6 +240,18 @@ def create_app() -> FastAPI:
     async def get_knowledge_base():
         return await asyncio.to_thread(learning_engine.knowledge.list_all)
 
+    @application.get("/knowledge/quarantine", dependencies=[Depends(require_auth)])
+    async def get_quarantined_knowledge():
+        items = await asyncio.to_thread(learning_engine.knowledge.list_quarantined)
+        return {"count": len(items), "items": items}
+
+    @application.post("/knowledge/{rule_id}/promote", dependencies=[Depends(require_auth)])
+    async def promote_quarantined_rule(rule_id: int, verifier_passed: bool = False):
+        res = await asyncio.to_thread(learning_engine.knowledge.promote_rule, rule_id, verifier_passed)
+        if not res.get("ok"):
+            raise HTTPException(status_code=400, detail=str(res.get("error", "Promotion denied")))
+        return res
+
     @application.get("/tools/learned", dependencies=[Depends(require_auth)])
     async def get_learned_tools():
         tools = await asyncio.to_thread(learning_engine.list_learned_tools)
@@ -214,6 +259,32 @@ def create_app() -> FastAPI:
             "count": len(tools),
             "tools": tools,
         }
+
+    @application.get("/tools/manifest", dependencies=[Depends(require_auth)])
+    async def get_tool_manifests():
+        manifests = tool_registry.list_manifests()
+        return {"count": len(manifests), "tools": manifests}
+
+    @application.get("/runs", dependencies=[Depends(require_auth)])
+    async def list_runs():
+        runs = await asyncio.to_thread(checkpoint_store.list_runs, 25)
+        return {"count": len(runs), "runs": runs}
+
+    @application.get("/runs/{run_id}", dependencies=[Depends(require_auth)])
+    async def get_run(run_id: str):
+        rec = await asyncio.to_thread(checkpoint_store.load_checkpoint, run_id)
+        if not rec:
+            raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found.")
+        return rec
+
+    @application.get("/runs/{run_id}/logs", dependencies=[Depends(require_auth)])
+    async def get_run_logs(run_id: str):
+        logs = await asyncio.to_thread(checkpoint_store.get_logs, run_id, 200)
+        return {"run_id": run_id, "count": len(logs), "logs": logs}
+
+    @application.get("/supervisor/status", dependencies=[Depends(require_auth)])
+    async def get_supervisor_status():
+        return await asyncio.to_thread(supervisor.read_status)
 
     @application.get("/mutations", dependencies=[Depends(require_auth)])
     async def list_mutations():
@@ -357,12 +428,21 @@ def create_app() -> FastAPI:
         async def event_stream() -> AsyncGenerator[str, None]:
             queue: asyncio.Queue[tuple[str, str]] = asyncio.Queue()
 
+            run_id = request.resume_run_id or checkpoint_store.new_run_id()
+
             async def emit(event_type: str, content: str) -> None:
+                await asyncio.to_thread(checkpoint_store.append_log, run_id, event_type, content)
                 await queue.put((event_type, content))
 
             async def run_graph() -> None:
                 try:
-                    await emit("telemetry", f"[RECEIVED] {request.message}")
+                    await emit("telemetry", f"[RECEIVED] {request.message} (run_id={run_id})")
+
+                    pol_ctx = PolicyContext.from_env(
+                        workdir=mutation_engine.base_dir,
+                        allowed_domains=request.allow_net or None,
+                        allowed_pins=request.allow_pins or None,
+                    )
 
                     compiled_graph = build_agent_graph(
                         router=router,
@@ -371,16 +451,52 @@ def create_app() -> FastAPI:
                         web_engine=web_engine,
                         mutation_engine=mutation_engine,
                         learning_engine=learning_engine,
+                        acceptance=request.acceptance,
+                        policy_context=pol_ctx,
+                        policy_engine=policy_engine,
+                        checkpoint_store=checkpoint_store,
+                        run_id=run_id,
+                        budget_usd=request.budget_usd,
+                        token_budget_override=request.token_budget,
+                        loop_deadline_override=request.wall_clock_seconds,
                     )
 
-                    initial_state = _make_initial_agent_state(
-                        request.message,
-                        max_iterations=request.max_iterations,
-                        target_file=request.target_file,
+                    loaded_ckpt = (
+                        await asyncio.to_thread(checkpoint_store.load_checkpoint, request.resume_run_id)
+                        if request.resume_run_id
+                        else None
                     )
+                    if loaded_ckpt and isinstance(loaded_ckpt.get("state"), dict):
+                        initial_state: AgentState = dict(loaded_ckpt["state"])  # type: ignore[assignment]
+                        initial_state["run_id"] = run_id
+                    else:
+                        initial_state = _make_initial_agent_state(
+                            request.message,
+                            max_iterations=request.max_iterations,
+                            target_file=request.target_file,
+                            run_id=run_id,
+                        )
+                        await asyncio.to_thread(
+                            checkpoint_store.create_run,
+                            request.message,
+                            request.acceptance.model_dump() if request.acceptance else {},
+                            {"allowed_net": request.allow_net, "allowed_pins": request.allow_pins},
+                            {"budget_usd": request.budget_usd, "token_budget": request.token_budget},
+                            dict(initial_state),
+                            run_id,
+                        )
 
                     final_state = await compiled_graph.ainvoke(initial_state)
-                    if final_state.get("status") in ("verified", "approved"):
+                    final_status = str(final_state.get("status", ""))
+                    if final_status in ("verified", "approved"):
+                        await asyncio.to_thread(
+                            checkpoint_store.finish_run,
+                            run_id,
+                            "done",
+                            str(final_state.get("confidence", "high")),
+                            "",
+                            dict(final_state),
+                        )
                         output_msg = final_state.get("final_response") or final_state.get("execution_output") or "Verified."
                         await emit("final", output_msg)
                     else:
@@ -390,12 +506,26 @@ def create_app() -> FastAPI:
                             or final_state.get("traceback")
                             or "Max iterations reached."
                         )
+                        outcome_val = (
+                            "killed"
+                            if (final_status in ("budget_halted", "killed") or final_state.get("outcome") == "killed")
+                            else "blocked"
+                        )
+                        await asyncio.to_thread(
+                            checkpoint_store.finish_run,
+                            run_id,
+                            outcome_val,
+                            str(final_state.get("confidence", "low")),
+                            str(summary),
+                            dict(final_state),
+                        )
                         await emit(
                             "error",
-                            f"[CIRCUIT BREAKER] Loop halted after {final_state.get('iteration_count', 0)} iterations: {summary}",
+                            f"[CIRCUIT BREAKER] Loop halted ({outcome_val}) after {final_state.get('iteration_count', 0)} iterations: {summary}",
                         )
                 except Exception as exc:
                     err_text = str(exc)
+                    await asyncio.to_thread(checkpoint_store.finish_run, run_id, "blocked", "low", err_text)
                     if "HYDRA_EXHAUSTED" in err_text:
                         task_id = router.queue.enqueue(request.message, err_text)
                         await emit(

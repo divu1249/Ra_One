@@ -5,7 +5,7 @@ import os
 import re
 import sqlite3
 import time
-from typing import Any
+from typing import Any, Optional
 
 try:
     import httpx
@@ -43,10 +43,17 @@ class EpisodicMemoryStore:
                         task_summary TEXT NOT NULL,
                         error_signature TEXT NOT NULL,
                         winning_strategy TEXT NOT NULL,
+                        outcome TEXT NOT NULL DEFAULT 'success',
+                        run_id TEXT NOT NULL DEFAULT '',
                         created_at REAL NOT NULL
                     )
                     """
                 )
+                cols = {row[1] for row in conn.execute("PRAGMA table_info(episodic_memory)").fetchall()}
+                if "outcome" not in cols:
+                    conn.execute("ALTER TABLE episodic_memory ADD COLUMN outcome TEXT NOT NULL DEFAULT 'success'")
+                if "run_id" not in cols:
+                    conn.execute("ALTER TABLE episodic_memory ADD COLUMN run_id TEXT NOT NULL DEFAULT ''")
 
     def _init_chroma(self) -> None:
         try:
@@ -82,17 +89,29 @@ class EpisodicMemoryStore:
             row = conn.execute("SELECT COUNT(*) FROM episodic_memory").fetchone()
             return int(row[0]) if row else 0
 
-    def list_episodes(self, limit: int = 25) -> list[dict[str, Any]]:
+    def list_episodes(self, limit: int = 25, outcome: Optional[str] = None) -> list[dict[str, Any]]:
         with contextlib.closing(self._connect()) as conn:
-            rows = conn.execute(
-                """
-                SELECT id, task_type, task_summary, error_signature, winning_strategy, created_at
-                FROM episodic_memory
-                ORDER BY id DESC
-                LIMIT ?
-                """,
-                (limit,),
-            ).fetchall()
+            if outcome in ("success", "failure"):
+                rows = conn.execute(
+                    """
+                    SELECT id, task_type, task_summary, error_signature, winning_strategy, outcome, run_id, created_at
+                    FROM episodic_memory
+                    WHERE outcome = ?
+                    ORDER BY id DESC
+                    LIMIT ?
+                    """,
+                    (outcome, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT id, task_type, task_summary, error_signature, winning_strategy, outcome, run_id, created_at
+                    FROM episodic_memory
+                    ORDER BY id DESC
+                    LIMIT ?
+                    """,
+                    (limit,),
+                ).fetchall()
             return [
                 {
                     "id": r[0],
@@ -100,16 +119,21 @@ class EpisodicMemoryStore:
                     "task_summary": r[2],
                     "error_signature": r[3],
                     "winning_strategy": r[4],
-                    "timestamp": r[5],
+                    "outcome": r[5],
+                    "run_id": r[6],
+                    "timestamp": r[7],
                 }
                 for r in rows
             ]
+
+    def list_failures(self, limit: int = 25) -> list[dict[str, Any]]:
+        return self.list_episodes(limit=limit, outcome="failure")
 
     def _get_episode_by_id(self, ep_id: int) -> dict[str, Any] | None:
         with contextlib.closing(self._connect()) as conn:
             row = conn.execute(
                 """
-                SELECT id, task_type, task_summary, error_signature, winning_strategy, created_at
+                SELECT id, task_type, task_summary, error_signature, winning_strategy, outcome, run_id, created_at
                 FROM episodic_memory WHERE id = ?
                 """,
                 (ep_id,),
@@ -122,7 +146,9 @@ class EpisodicMemoryStore:
                 "task_summary": row[2],
                 "error_signature": row[3],
                 "winning_strategy": row[4],
-                "timestamp": row[5],
+                "outcome": row[5],
+                "run_id": row[6],
+                "timestamp": row[7],
             }
 
     def _record_local_sync(
@@ -132,21 +158,24 @@ class EpisodicMemoryStore:
         error_signature: str,
         winning_strategy: str,
         ts: float,
+        outcome: str = "success",
+        run_id: str = "",
     ) -> int:
+        clean_outcome = "failure" if outcome == "failure" else "success"
         with contextlib.closing(self._connect()) as conn:
             with conn:
                 cur = conn.execute(
                     """
-                    INSERT INTO episodic_memory (task_type, task_summary, error_signature, winning_strategy, created_at)
-                    VALUES (?, ?, ?, ?, ?)
+                    INSERT INTO episodic_memory (task_type, task_summary, error_signature, winning_strategy, outcome, run_id, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (task_type, task_summary[:300], error_signature[:200], winning_strategy[:800], ts),
+                    (task_type, task_summary[:300], error_signature[:200], winning_strategy[:800], clean_outcome, run_id[:64], ts),
                 )
                 ep_id = int(cur.lastrowid or 0)
 
         if self._chroma_collection is not None:
             try:
-                doc = f"Task: {task_summary}\nError: {error_signature}\nStrategy: {winning_strategy}"
+                doc = f"Outcome: {clean_outcome}\nTask: {task_summary}\nError: {error_signature}\nStrategy: {winning_strategy}"
                 self._chroma_collection.upsert(
                     ids=[f"ep_{ep_id}"],
                     documents=[doc],
@@ -154,6 +183,7 @@ class EpisodicMemoryStore:
                         {
                             "task_type": task_type,
                             "error_signature": error_signature[:200],
+                            "outcome": clean_outcome,
                             "timestamp": ts,
                         }
                     ],
@@ -168,8 +198,11 @@ class EpisodicMemoryStore:
         task_summary: str,
         error_signature: str,
         winning_strategy: str,
+        outcome: str = "success",
+        run_id: str = "",
     ) -> dict[str, Any]:
         ts = time.time()
+        clean_outcome = "failure" if outcome == "failure" else "success"
         ep_id = await asyncio.to_thread(
             self._record_local_sync,
             task_type,
@@ -177,6 +210,8 @@ class EpisodicMemoryStore:
             error_signature,
             winning_strategy,
             ts,
+            clean_outcome,
+            run_id,
         )
 
         supabase_url = os.getenv("SUPABASE_URL", "").strip()
@@ -208,6 +243,8 @@ class EpisodicMemoryStore:
             "task_summary": task_summary[:300],
             "error_signature": error_signature[:200],
             "winning_strategy": winning_strategy[:800],
+            "outcome": clean_outcome,
+            "run_id": run_id[:64],
             "timestamp": ts,
         }
 

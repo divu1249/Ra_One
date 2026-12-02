@@ -19,8 +19,8 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY --chown=raone:raone . .
 
-RUN mkdir -p /app/.raone_snapshots /app/data/.cache/chroma /app/tools/learned /app/strategies \
-    && chown -R raone:raone /app/.raone_snapshots /app/data /app/tools /app/strategies
+RUN mkdir -p /app/.raone_snapshots /app/.raone_releases /app/data/.cache/chroma /app/tools/learned /app/strategies /app/prompts \
+    && chown -R raone:raone /app/.raone_snapshots /app/.raone_releases /app/data /app/tools /app/strategies /app/prompts
 
 USER raone
 

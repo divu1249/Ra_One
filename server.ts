@@ -310,7 +310,33 @@ export async function createProxyApp(config: ProxyConfig = {}) {
 
   app.get('/memory', enforceRateLimit, requireAuth, proxyJson(() => '/memory'));
   app.get('/knowledge', enforceRateLimit, requireAuth, proxyJson(() => '/knowledge'));
+  app.get('/knowledge/quarantine', enforceRateLimit, requireAuth, proxyJson(() => '/knowledge/quarantine'));
+  app.post(
+    '/knowledge/:id/promote',
+    enforceRateLimit,
+    requireAuth,
+    proxyJson((req) => {
+      const id = encodeURIComponent(String(req.params.id || ''));
+      const vp = req.query.verifier_passed === 'true' ? 'true' : 'false';
+      return `/knowledge/${id}/promote?verifier_passed=${vp}`;
+    })
+  );
   app.get('/tools/learned', enforceRateLimit, requireAuth, proxyJson(() => '/tools/learned'));
+  app.get('/tools/manifest', enforceRateLimit, requireAuth, proxyJson(() => '/tools/manifest'));
+  app.get('/runs', enforceRateLimit, requireAuth, proxyJson(() => '/runs'));
+  app.get(
+    '/runs/:id',
+    enforceRateLimit,
+    requireAuth,
+    proxyJson((req) => `/runs/${encodeURIComponent(String(req.params.id || ''))}`)
+  );
+  app.get(
+    '/runs/:id/logs',
+    enforceRateLimit,
+    requireAuth,
+    proxyJson((req) => `/runs/${encodeURIComponent(String(req.params.id || ''))}/logs`)
+  );
+  app.get('/supervisor/status', enforceRateLimit, requireAuth, proxyJson(() => '/supervisor/status'));
   app.get('/mutations', enforceRateLimit, requireAuth, proxyJson(() => '/mutations'));
   app.post('/mutations/rollback', enforceRateLimit, requireAuth, proxyJson(() => '/mutations/rollback'));
   app.post(

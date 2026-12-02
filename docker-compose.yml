@@ -41,6 +41,7 @@ services:
       - /tmp:rw,noexec,nosuid,size=128m
     volumes:
       - ra_one_snapshots:/app/.raone_snapshots
+      - ra_one_releases:/app/.raone_releases
       - ra_one_data:/app/data
       - ra_one_learned_tools:/app/tools/learned
       - ra_one_strategies:/app/strategies
@@ -101,6 +102,13 @@ services:
       - FREELLMAPI_MODEL_CRITIC=${FREELLMAPI_MODEL_CRITIC:-auto:smart}
       - FREELLMAPI_MODEL_FAST=${FREELLMAPI_MODEL_FAST:-auto:fast}
       - FREELLMAPI_PRIORITY=${FREELLMAPI_PRIORITY:-overflow}
+      - RA_ONE_SUPERVISOR_SECRET=${RA_ONE_SUPERVISOR_SECRET:-}
+      - RA_ONE_WATCHDOG_SECRET=${RA_ONE_WATCHDOG_SECRET:-}
+      - RA_ONE_BUDGET_USD=${RA_ONE_BUDGET_USD:-0}
+      - RA_ONE_ALLOWED_NET_DOMAINS=${RA_ONE_ALLOWED_NET_DOMAINS:-}
+      - RA_ONE_ALLOW_HARDWARE=${RA_ONE_ALLOW_HARDWARE:-false}
+      - RA_ONE_ALLOWED_PINS=${RA_ONE_ALLOWED_PINS:-}
+      - RA_ONE_ALLOWED_SERIAL_PORTS=${RA_ONE_ALLOWED_SERIAL_PORTS:-}
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/health"]
       interval: 30s
@@ -117,6 +125,7 @@ networks:
 
 volumes:
   ra_one_snapshots:
+  ra_one_releases:
   ra_one_data:
   ra_one_learned_tools:
   ra_one_strategies:

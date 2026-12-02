@@ -47,6 +47,12 @@ async function startMockCore(handlers: {
     res.json({ status: { backend: 'sqlite', episode_count: 1 }, episodes: [{ id: 1, task_type: 'python' }] });
   });
 
+  app.get('/runs', (_req, res) => res.json({ count: 0, runs: [] }));
+  app.get('/supervisor/status', (_req, res) => res.json({ sentinel_present: false }));
+  app.get('/tools/manifest', (_req, res) => res.json({ count: 1, tools: [{ name: 'run_python' }] }));
+  app.get('/knowledge/quarantine', (_req, res) => res.json({ count: 0, items: [] }));
+  app.post('/knowledge/:id/promote', (req, res) => res.json({ ok: true, id: req.params.id, verifier_passed: req.query.verifier_passed }));
+
   app.post('/mutations/:id/apply', (req, res) => {
     if (!handlers.liveMutationsEnabled) {
       res.status(403).json({ detail: 'Live mutations disabled' });
@@ -134,7 +140,14 @@ test('Proxy enforces fail-closed Bearer auth on all protected routes, keeps unau
     const protectedEndpoints: Array<[string, string]> = [
       ['GET', '/memory'],
       ['GET', '/knowledge'],
+      ['GET', '/knowledge/quarantine'],
+      ['POST', '/knowledge/1/promote'],
       ['GET', '/tools/learned'],
+      ['GET', '/tools/manifest'],
+      ['GET', '/runs'],
+      ['GET', '/runs/run_1'],
+      ['GET', '/runs/run_1/logs'],
+      ['GET', '/supervisor/status'],
       ['GET', '/mutations'],
       ['POST', '/mutations/rollback'],
       ['POST', '/mutations/mut_1/apply'],
@@ -162,9 +175,20 @@ test('Proxy enforces fail-closed Bearer auth on all protected routes, keeps unau
     const fullHealth = (await fullHealthRes.json()) as Record<string, unknown>;
     assert.ok('providers' in fullHealth);
 
-    // Authenticated /memory succeeds
+    // Authenticated /memory and new reliability routes succeed
     const memRes = await fetch(`${proxy.url}/memory`, { headers: authHeaders });
     assert.equal(memRes.status, 200);
+    for (const route of ['/runs', '/supervisor/status', '/tools/manifest', '/knowledge/quarantine']) {
+      const r = await fetch(`${proxy.url}${route}`, { headers: authHeaders });
+      assert.equal(r.status, 200, `Expected 200 on authenticated ${route}`);
+    }
+    const promRes = await fetch(`${proxy.url}/knowledge/1/promote?verifier_passed=true`, {
+      method: 'POST',
+      headers: authHeaders,
+    });
+    assert.equal(promRes.status, 200);
+    const promJson = (await promRes.json()) as Record<string, unknown>;
+    assert.equal(promJson.verifier_passed, 'true');
 
     // Mutation apply preserves upstream 403 when live mutations are disabled
     const mutApply = await fetch(`${proxy.url}/mutations/mut_1/apply`, {

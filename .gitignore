@@ -23,6 +23,8 @@ ra_one_terminal/dist/
 *.sqlite3
 *.wav
 .raone_snapshots/
+.raone_releases/
+ra_one_core/.raone_releases/
 tts_cache/
 ra_one_core/tools/learned/
 tools/learned/

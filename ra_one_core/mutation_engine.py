@@ -9,6 +9,7 @@ import os
 import posixpath
 import re
 import secrets
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -80,12 +81,65 @@ IMMUTABLE_BASENAMES = {
     ".gitignore",
 }
 
+TIER_B_CORE_FILES = {
+    "hydra_router.py",
+    "ra_one_core/hydra_router.py",
+    "agent_graph.py",
+    "ra_one_core/agent_graph.py",
+    "learning_engine.py",
+    "ra_one_core/learning_engine.py",
+    "web_engine.py",
+    "ra_one_core/web_engine.py",
+    "memory_store.py",
+    "ra_one_core/memory_store.py",
+    "schemas.py",
+    "ra_one_core/schemas.py",
+    "verifiers.py",
+    "ra_one_core/verifiers.py",
+    "tools_policy.py",
+    "ra_one_core/tools_policy.py",
+    "checkpoint_store.py",
+    "ra_one_core/checkpoint_store.py",
+}
+
+TIER_C_IMMUTABLE_FILES = {
+    "supervisor.py",
+    "ra_one_core/supervisor.py",
+    "hardware_watchdog.py",
+    "ra_one_core/hardware_watchdog.py",
+    "mutation_engine.py",
+    "ra_one_core/mutation_engine.py",
+    "sandbox.py",
+    "ra_one_core/sandbox.py",
+    "sandbox_runner.py",
+    "ra_one_core/sandbox_runner.py",
+    "security.py",
+    "ra_one_core/security.py",
+    "main.py",
+    "ra_one_core/main.py",
+    "cli.py",
+    "ra_one_core/cli.py",
+    "raone.py",
+    "dockerfile",
+    "ra_one_core/dockerfile",
+    "requirements.txt",
+    "ra_one_core/requirements.txt",
+    "docker-compose.yml",
+    "server.ts",
+    "package.json",
+    ".env",
+    ".env.local",
+    ".gitignore",
+}
+
 ALLOWED_MUTATION_PREFIXES = (
     "tools/learned/",
     "strategies/",
+    "prompts/",
     "sandbox_probe.py",
     "ra_one_core/tools/learned/",
     "ra_one_core/strategies/",
+    "ra_one_core/prompts/",
     "ra_one_core/sandbox_probe.py",
 )
 
@@ -237,6 +291,126 @@ class MutationEngine:
             return True, "ALLOWLIST POLICY LOCK: Direct mutation of tool registry.json is prohibited."
 
         return False, ""
+
+    def classify_tier(self, target_file: str) -> str:
+        ok, rel, _ = self._normalize_rel(target_file)
+        if not ok:
+            return "C"
+        lower = rel.lower()
+        base = posixpath.basename(lower)
+        if lower in TIER_C_IMMUTABLE_FILES or base in {posixpath.basename(p) for p in TIER_C_IMMUTABLE_FILES}:
+            return "C"
+        if lower in TIER_B_CORE_FILES or base in {posixpath.basename(p) for p in TIER_B_CORE_FILES}:
+            return "B"
+        if _is_within_allowed_prefixes(lower):
+            return "A"
+        return "C"
+
+    def stage_tier_b_candidate(
+        self,
+        target_file: str,
+        new_code: str,
+        releases_root: str = ".raone_releases",
+        test_cmd: Optional[list[str]] = None,
+        canary_code: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Stage a Tier-B core mutation in an isolated git worktree/release candidate (NEVER writes to live tree)."""
+        ok, rel, err = self._normalize_rel(target_file)
+        if not ok:
+            return {"ok": False, "error": err}
+
+        tier = self.classify_tier(rel)
+        if tier == "C":
+            return {"ok": False, "error": f"TIER_C IMMUTABLE LOCK: '{rel}' cannot be mutated even as a candidate."}
+        if tier != "B":
+            return {"ok": False, "error": f"'{rel}' is Tier {tier}; use stage_and_verify for Tier A."}
+
+        if rel.endswith(".py"):
+            syntax_ok, syntax_err = self._check_python_syntax(new_code, rel)
+            if not syntax_ok:
+                return {"ok": False, "error": f"Tier-B candidate syntax error: {syntax_err}"}
+
+        cand_id = f"cand_{int(time.time() * 1000)}_{secrets.token_hex(3)}"
+        rel_root = os.path.realpath(os.path.join(self.base_dir, releases_root))
+        os.makedirs(rel_root, exist_ok=True)
+        cand_dir = os.path.join(rel_root, cand_id)
+
+        used_git_worktree = False
+        git_dir = os.path.join(self.base_dir, ".git")
+        if os.path.isdir(git_dir):
+            wt = subprocess.run(
+                ["git", "worktree", "add", "--detach", cand_dir, "HEAD"],
+                cwd=self.base_dir,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            if wt.returncode == 0:
+                used_git_worktree = True
+
+        if not used_git_worktree:
+            shutil.copytree(
+                self.base_dir,
+                cand_dir,
+                ignore=shutil.ignore_patterns(".git", ".raone_releases", ".raone_snapshots", "data", "__pycache__", "node_modules"),
+            )
+
+        cand_target = os.path.realpath(os.path.join(cand_dir, rel))
+        cand_root_real = os.path.realpath(cand_dir)
+        if os.path.commonpath([cand_root_real, cand_target]) != cand_root_real:
+            return {"ok": False, "error": f"Candidate containment fault for '{rel}'."}
+        os.makedirs(os.path.dirname(cand_target), exist_ok=True)
+        self._atomic_write_text(cand_target, new_code)
+
+        # Verify py_compile + optional test suite + optional canary inside candidate dir
+        if rel.endswith(".py"):
+            comp = subprocess.run([sys.executable, "-m", "py_compile", cand_target], capture_output=True, text=True, timeout=10)
+            if comp.returncode != 0:
+                return {"ok": False, "candidate_dir": cand_dir, "error": f"Candidate py_compile failed: {comp.stderr}"}
+
+        if test_cmd:
+            t_proc = subprocess.run(test_cmd, cwd=cand_dir, capture_output=True, text=True, timeout=30, shell=False)
+            if t_proc.returncode != 0:
+                return {
+                    "ok": False,
+                    "candidate_dir": cand_dir,
+                    "error": f"Candidate test suite failed (exit {t_proc.returncode}): {(t_proc.stderr or t_proc.stdout)[:400]}",
+                }
+
+        if canary_code:
+            canary_res = run_python_sandbox(canary_code, timeout_seconds=10, learned_tools_dir="")
+            if not canary_res.success:
+                return {
+                    "ok": False,
+                    "candidate_dir": cand_dir,
+                    "error": f"Candidate canary failed: {canary_res.traceback_text[:400]}",
+                }
+
+        with self._ledger_lock():
+            ledger = self._read_ledger_unlocked()
+            ledger.append(
+                {
+                    "mutation_id": cand_id,
+                    "tier": "B",
+                    "target_file": rel,
+                    "candidate_dir": cand_dir,
+                    "used_git_worktree": used_git_worktree,
+                    "code_sha256": _sha256_text(new_code),
+                    "status": "candidate_verified",
+                    "created_at": time.time(),
+                }
+            )
+            self._save_ledger_unlocked(ledger)
+
+        return {
+            "ok": True,
+            "mutation_id": cand_id,
+            "tier": "B",
+            "target_file": rel,
+            "candidate_dir": cand_dir,
+            "used_git_worktree": used_git_worktree,
+            "status": "candidate_verified",
+        }
 
     def is_audit_blocked_path(self, target_file: str) -> tuple[bool, str]:
         """Denylist for audit_code reads: blocks secrets, kernel internals, DBs, ledgers, and traversal."""

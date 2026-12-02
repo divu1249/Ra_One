@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -72,14 +73,20 @@ class KnowledgeStore:
         title: str,
         summary: str,
         code_snippets: Optional[list[str]] = None,
+        content_sha256: Optional[str] = None,
+        status: str = "quarantined",
     ) -> dict[str, Any]:
         self._ensure_loaded()
         now = time.time()
+        digest = content_sha256 or hashlib.sha256(summary.encode("utf-8", errors="replace")).hexdigest()
         doc = {
             "url": url,
             "title": title[:200],
             "summary": summary[:2500],
             "code_snippets": (code_snippets or [])[:6],
+            "content_sha256": digest,
+            "fetched_at": now,
+            "status": "promoted" if status == "promoted" else "quarantined",
             "timestamp": now,
         }
         docs: list[dict[str, Any]] = self._data["documents"]
@@ -123,16 +130,31 @@ class KnowledgeStore:
         error_signature: str,
         winning_strategy: str,
         source_urls: Optional[list[str]] = None,
+        quarantined: Optional[bool] = None,
+        provenance_hash: Optional[str] = None,
+        verified_test_hash: Optional[str] = None,
     ) -> dict[str, Any]:
         self._ensure_loaded()
         rule_id = int(self._data.get("next_rule_id", 1))
         self._data["next_rule_id"] = rule_id + 1
+        urls = (source_urls or [])[:5]
+        # Web-derived rules start quarantined until verified by an executable test
+        is_quarantined = bool(urls) if quarantined is None else bool(quarantined)
+        if error_signature in ("verified_run", "resolved_self_heal", "learned_tool") and verified_test_hash:
+            is_quarantined = False
+        prov_digest = provenance_hash or hashlib.sha256(
+            f"{','.join(urls)}|{winning_strategy}".encode("utf-8", errors="replace")
+        ).hexdigest()
         rule = {
             "id": rule_id,
             "task_domain": task_domain[:120],
             "error_signature": error_signature[:180],
             "winning_strategy": winning_strategy[:800],
-            "source_urls": (source_urls or [])[:5],
+            "source_urls": urls,
+            "provenance_hash": prov_digest,
+            "status": "quarantined" if is_quarantined else "promoted",
+            "verified_test_hash": verified_test_hash or "",
+            "fetched_at": time.time(),
             "timestamp": time.time(),
         }
         self._data["rules"].append(rule)
@@ -141,7 +163,31 @@ class KnowledgeStore:
         self._persist()
         return rule
 
-    def recall_rules(self, query: str, top_k: int = 3) -> list[dict[str, Any]]:
+    def promote_rule(
+        self,
+        rule_id: int,
+        verifier_passed: bool = False,
+        test_hash: str = "",
+    ) -> dict[str, Any]:
+        """Promote a quarantined knowledge rule ONLY after code using it passes an executable test."""
+        if not verifier_passed:
+            return {"ok": False, "error": "Cannot promote quarantined knowledge without passing test verification."}
+        self._ensure_loaded()
+        for rule in self._data["rules"]:
+            if int(rule.get("id", 0)) == int(rule_id):
+                rule["status"] = "promoted"
+                rule["verified_test_hash"] = test_hash or hashlib.sha256(str(rule_id).encode("utf-8")).hexdigest()[:16]
+                rule["promoted_at"] = time.time()
+                self._persist()
+                return {"ok": True, "rule": rule}
+        return {"ok": False, "error": f"Rule #{rule_id} not found."}
+
+    def recall_rules(
+        self,
+        query: str,
+        top_k: int = 3,
+        include_quarantined: bool = False,
+    ) -> list[dict[str, Any]]:
         self._ensure_loaded()
         rules = self._data["rules"]
         if not rules:
@@ -149,6 +195,8 @@ class KnowledgeStore:
         tokens = set(re.findall(r"[a-z0-9_]{2,}", query.lower()))
         scored: list[tuple[int, int, dict[str, Any]]] = []
         for rule in rules:
+            if not include_quarantined and rule.get("status", "promoted") == "quarantined":
+                continue
             haystack = f"{rule.get('task_domain', '')} {rule.get('error_signature', '')} {rule.get('winning_strategy', '')}".lower()
             r_tokens = set(re.findall(r"[a-z0-9_]{2,}", haystack))
             overlap = len(tokens & r_tokens)
@@ -157,11 +205,24 @@ class KnowledgeStore:
         scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
         return [item[2] for item in scored[:top_k]]
 
+    def list_quarantined(self) -> list[dict[str, Any]]:
+        self._ensure_loaded()
+        return [r for r in reversed(self._data["rules"]) if r.get("status") == "quarantined"]
+
+    def quarantine_stats(self) -> dict[str, int]:
+        self._ensure_loaded()
+        q_count = sum(1 for r in self._data["rules"] if r.get("status") == "quarantined")
+        p_count = sum(1 for r in self._data["rules"] if r.get("status", "promoted") == "promoted")
+        return {"quarantined": q_count, "promoted": p_count}
+
     def list_all(self) -> dict[str, Any]:
         self._ensure_loaded()
+        stats = self.quarantine_stats()
         return {
             "documents_count": len(self._data["documents"]),
             "rules_count": len(self._data["rules"]),
+            "quarantined_rules_count": stats["quarantined"],
+            "promoted_rules_count": stats["promoted"],
             "documents": list(reversed(self._data["documents"]))[:50],
             "rules": list(reversed(self._data["rules"]))[:50],
             "load_warning": self.last_load_error,
