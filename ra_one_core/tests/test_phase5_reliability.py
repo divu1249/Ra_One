@@ -67,6 +67,8 @@ class Phase5ReliabilityTests(unittest.TestCase):
         self._saved_env = dict(os.environ)
         for k in ("GEMINI_API_KEY", "GROQ_API_KEY", "DEEPSEEK_API_KEY", "OPENROUTER_API_KEY", "LOCAL_LLM_URL", "FREELLMAPI_ENABLED"):
             os.environ.pop(k, None)
+        os.environ["RA_ONE_SANDBOX_BACKEND"] = "subprocess"
+        os.environ["RA_ONE_ALLOW_INSECURE_SUBPROCESS"] = "true"
 
     def tearDown(self) -> None:
         os.environ.clear()

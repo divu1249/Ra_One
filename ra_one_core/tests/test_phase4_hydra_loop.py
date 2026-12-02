@@ -263,6 +263,8 @@ class Phase4HydraLoopAndMemoryTests(unittest.TestCase):
             "FREELLMAPI_PRIORITY",
         ):
             os.environ.pop(key, None)
+        os.environ["RA_ONE_SANDBOX_BACKEND"] = "subprocess"
+        os.environ["RA_ONE_ALLOW_INSECURE_SUBPROCESS"] = "true"
 
     def tearDown(self) -> None:
         os.environ.clear()
@@ -327,10 +329,14 @@ class Phase4HydraLoopAndMemoryTests(unittest.TestCase):
         os.environ["GROQ_API_KEY"] = "groq-key"
         router = HydraRouter()
 
-        # TruncatedOutputError, EmptyCompletionError, RequestLevelError do NOT increment fail_streak or cooldown
-        for exc in (TruncatedOutputError("len"), EmptyCompletionError("empty"), RequestLevelError("HTTP 400 bad")):
+        # TruncatedOutputError, EmptyCompletionError, RequestLevelError return distinct categories with zero health penalty
+        for exc, expected_cls in (
+            (TruncatedOutputError("len"), "truncated_response"),
+            (EmptyCompletionError("empty"), "empty_response"),
+            (RequestLevelError("HTTP 400 bad"), "request_validation"),
+        ):
             cls = router._record_failure("gemini", exc)
-            self.assertEqual(cls, "request_error_no_penalty")
+            self.assertEqual(cls, expected_cls)
             self.assertEqual(router.states["gemini"].fail_streak, 0)
             self.assertEqual(router.states["gemini"].cooldown_until, 0.0)
 

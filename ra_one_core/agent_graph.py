@@ -14,6 +14,7 @@ from hydra_router import HydraRouter, SensitivityLevel
 from learning_engine import LearningEngine
 from memory_store import EpisodicMemoryStore
 from mutation_engine import MutationEngine, _sha256_text
+from runtime.state_machine import TaskLifecycleState, TaskStateTracker
 from sandbox import run_python_sandbox_async
 from schemas import (
     AcceptanceCheck,
@@ -82,6 +83,8 @@ class AgentState(TypedDict, total=False):
     escalation_stage: int
     verifier_details: list[dict[str, Any]]
     halt_reason: str
+    lifecycle_state: str
+    lifecycle_history: list[dict[str, Any]]
 
 
 ACTOR_SYSTEM_PROMPT = """You are Ra.One 2.0, a cold, calculating, deterministic autonomous software engineering orchestrator.
@@ -338,6 +341,7 @@ def build_agent_graph(
     loop_deadline_override: Optional[float] = None,
     heartbeat_fn: Optional[Callable[[dict[str, Any]], None]] = None,
     kill_check_fn: Optional[Callable[[], Optional[str]]] = None,
+    cancel_check_fn: Optional[Callable[[], bool]] = None,
 ):
     sandbox_timeout = int(os.getenv("SANDBOX_TIMEOUT_SECONDS", "10"))
     loop_deadline_seconds = float(
@@ -363,13 +367,43 @@ def build_agent_graph(
         if checkpoint_store and run_id:
             await asyncio.to_thread(checkpoint_store.save_checkpoint, run_id, dict(state))
 
+    def _make_tracker(state: AgentState, default_state: TaskLifecycleState = TaskLifecycleState.CREATED) -> TaskStateTracker:
+        raw_st = str(state.get("lifecycle_state") or "")
+        if not raw_st:
+            cur = default_state
+        else:
+            try:
+                cur = TaskLifecycleState(raw_st)
+            except ValueError:
+                cur = default_state
+        return TaskStateTracker(
+            run_id=str(state.get("run_id") or run_id or ""),
+            initial_state=cur,
+            history=list(state.get("lifecycle_history") or []),
+        )
+
+    def _safe_transition(tracker: TaskStateTracker, target: TaskLifecycleState, reason: str) -> None:
+        if not tracker.is_terminal:
+            tracker.transition(target, reason)
+
     async def memory_node(state: AgentState) -> dict[str, Any]:
+        tracker = _make_tracker(state, TaskLifecycleState.CREATED)
         # If resuming from checkpoint with existing memory_context/iterations, preserve state cleanly
         if state.get("iteration_count", 0) > 0 and state.get("status") not in ("init", ""):
+            if tracker.state in (TaskLifecycleState.FAILED, TaskLifecycleState.BLOCKED):
+                tracker = TaskStateTracker(
+                    run_id=tracker.run_id,
+                    initial_state=TaskLifecycleState.PLANNING,
+                    history=tracker.history + [{"from": tracker.state.value, "to": TaskLifecycleState.PLANNING.value, "reason": "resumed_from_checkpoint", "ts": time.time()}],
+                )
+            else:
+                _safe_transition(tracker, TaskLifecycleState.PLANNING, "resumed_from_checkpoint")
             await emit("memory", f"[CHECKPOINT RESUME] Resuming run at iteration {state.get('iteration_count', 0)}.")
             return {
                 "started_at": time.monotonic() - float(state.get("elapsed_seconds_offset", 0.0)),
                 "status": "resumed",
+                "lifecycle_state": tracker.state.value,
+                "lifecycle_history": tracker.history,
             }
 
         recalled = await memory.recall_async(state["task"], top_k=3)
@@ -382,6 +416,7 @@ def build_agent_graph(
         if learned_rules:
             await emit("memory", f"[LEARNING] Recalled {len(learned_rules)} promoted domain heuristic(s).")
 
+        _safe_transition(tracker, TaskLifecycleState.PLANNING, "memory_retrieved")
         next_state = {
             "run_id": run_id or state.get("run_id", ""),
             "memory_context": recalled,
@@ -400,19 +435,42 @@ def build_agent_graph(
             "outcome": state.get("outcome", "done"),
             "confidence": state.get("confidence", "high"),
             "status": "memory_retrieved",
+            "lifecycle_state": tracker.state.value,
+            "lifecycle_history": tracker.history,
         }
         await _save_ckpt({**state, **next_state})
         return next_state
 
     async def actor_node(state: AgentState) -> dict[str, Any]:
+        tracker = _make_tracker(state, TaskLifecycleState.PLANNING)
         if heartbeat_fn is not None:
             heartbeat_fn(dict(state))
+
+        if cancel_check_fn is not None and cancel_check_fn():
+            msg = "Run cancelled by user."
+            _safe_transition(tracker, TaskLifecycleState.CANCELLED, msg)
+            return {
+                "status": "cancelled",
+                "outcome": "cancelled",
+                "halt_reason": msg,
+                "critique": msg,
+                "lifecycle_state": tracker.state.value,
+                "lifecycle_history": tracker.history,
+            }
 
         if kill_check_fn is not None:
             kill_reason = kill_check_fn()
             if kill_reason:
                 msg = f"Supervisor kill triggered: {kill_reason}"
-                return {"status": "killed", "outcome": "killed", "halt_reason": msg, "critique": msg}
+                _safe_transition(tracker, TaskLifecycleState.KILLED, msg)
+                return {
+                    "status": "killed",
+                    "outcome": "killed",
+                    "halt_reason": msg,
+                    "critique": msg,
+                    "lifecycle_state": tracker.state.value,
+                    "lifecycle_history": tracker.history,
+                }
 
         started_at = state.get("started_at") or time.monotonic()
         elapsed = time.monotonic() - started_at
@@ -421,13 +479,40 @@ def build_agent_graph(
 
         if elapsed >= loop_deadline_seconds:
             msg = f"Wall-clock budget exceeded ({loop_deadline_seconds}s)."
-            return {"status": "budget_halted", "outcome": "killed", "halt_reason": msg, "critique": msg, "elapsed_seconds_offset": elapsed}
+            _safe_transition(tracker, TaskLifecycleState.KILLED, msg)
+            return {
+                "status": "budget_halted",
+                "outcome": "killed",
+                "halt_reason": msg,
+                "critique": msg,
+                "elapsed_seconds_offset": elapsed,
+                "lifecycle_state": tracker.state.value,
+                "lifecycle_history": tracker.history,
+            }
         if tokens_used >= token_budget:
             msg = f"Token budget exceeded ({tokens_used}/{token_budget})."
-            return {"status": "budget_halted", "outcome": "killed", "halt_reason": msg, "critique": msg, "elapsed_seconds_offset": elapsed}
+            _safe_transition(tracker, TaskLifecycleState.KILLED, msg)
+            return {
+                "status": "budget_halted",
+                "outcome": "killed",
+                "halt_reason": msg,
+                "critique": msg,
+                "elapsed_seconds_offset": elapsed,
+                "lifecycle_state": tracker.state.value,
+                "lifecycle_history": tracker.history,
+            }
         if usd_budget > 0.0 and cost_usd >= usd_budget:
             msg = f"USD budget exceeded (${cost_usd:.4f}/${usd_budget:.4f})."
-            return {"status": "budget_halted", "outcome": "killed", "halt_reason": msg, "critique": msg, "elapsed_seconds_offset": elapsed}
+            _safe_transition(tracker, TaskLifecycleState.KILLED, msg)
+            return {
+                "status": "budget_halted",
+                "outcome": "killed",
+                "halt_reason": msg,
+                "critique": msg,
+                "elapsed_seconds_offset": elapsed,
+                "lifecycle_state": tracker.state.value,
+                "lifecycle_history": tracker.history,
+            }
 
         iteration = int(state.get("iteration_count", 0)) + 1
         await emit("actor", f"[ACTOR] Iteration {iteration}/{state.get('max_iterations', 5)} — planning action.")
@@ -521,6 +606,7 @@ def build_agent_graph(
 
         if actor_obj is None:
             await emit("critic", f"[TRANSLATION LAYER] Pydantic schema violation blocked before execution: {last_err}")
+            _safe_transition(tracker, TaskLifecycleState.VERIFYING, "schema_error")
             err_state = {
                 "iteration_count": iteration,
                 "tokens_used": tokens_used,
@@ -536,6 +622,8 @@ def build_agent_graph(
                 "traceback": f"PydanticValidationError: {last_err}",
                 "critique": f"Output failed ActorOutput Pydantic schema: {last_err}. Return a ```json header block and a ```python block.",
                 "status": "schema_error",
+                "lifecycle_state": tracker.state.value,
+                "lifecycle_history": tracker.history,
             }
             await _save_ckpt({**state, **err_state})
             return err_state
@@ -546,6 +634,7 @@ def build_agent_graph(
 
         if actor_obj.action == "blocked":
             reason = actor_obj.error_reason or actor_obj.response or actor_obj.thought
+            _safe_transition(tracker, TaskLifecycleState.BLOCKED, reason)
             blocked_state = {
                 "iteration_count": iteration,
                 "tokens_used": tokens_used,
@@ -558,6 +647,8 @@ def build_agent_graph(
                 "status": "blocked",
                 "halt_reason": reason,
                 "critique": reason,
+                "lifecycle_state": tracker.state.value,
+                "lifecycle_history": tracker.history,
             }
             await _save_ckpt({**state, **blocked_state})
             return blocked_state
@@ -572,6 +663,7 @@ def build_agent_graph(
         if actor_obj.action == "replan":
             step_idx = 0
 
+        _safe_transition(tracker, TaskLifecycleState.POLICY_CHECK, f"planned:{actor_obj.action}")
         acted_state = {
             "iteration_count": iteration,
             "tokens_used": tokens_used,
@@ -596,24 +688,39 @@ def build_agent_graph(
             "final_response": actor_obj.response,
             "actor_raw": raw_content,
             "status": "acted",
+            "lifecycle_state": tracker.state.value,
+            "lifecycle_history": tracker.history,
         }
         await _save_ckpt({**state, **acted_state})
         return acted_state
 
     async def sandbox_node(state: AgentState) -> dict[str, Any]:
-        if state.get("status") in ("budget_halted", "killed", "blocked"):
-            return {"status": state.get("status")}
+        tracker = _make_tracker(state, TaskLifecycleState.POLICY_CHECK)
+        if state.get("status") in ("budget_halted", "killed", "blocked", "cancelled"):
+            return {
+                "status": state.get("status"),
+                "lifecycle_state": tracker.state.value,
+                "lifecycle_history": tracker.history,
+            }
 
         action = state.get("action", "")
         if action == "schema_error":
-            return {"status": "needs_critique"}
+            return {
+                "status": "needs_critique",
+                "lifecycle_state": tracker.state.value,
+                "lifecycle_history": tracker.history,
+            }
 
         if action == "replan":
+            _safe_transition(tracker, TaskLifecycleState.EXECUTING, "execute:replan")
+            _safe_transition(tracker, TaskLifecycleState.PLANNING, "replanned")
             return {
                 "execution_output": f"Replanned {len(state.get('plan', []))} step(s).",
                 "exit_code": 0,
                 "traceback": "",
                 "status": "web_gathered",
+                "lifecycle_state": tracker.state.value,
+                "lifecycle_history": tracker.history,
             }
 
         # Policy Engine check BEFORE any action executes (Default Deny)
@@ -628,6 +735,11 @@ def build_agent_graph(
         decision = pol_engine.authorize(action, merged_args, pol_ctx)
         if not decision.allowed:
             await emit("error", f"[POLICY DENIED] {decision.reason}")
+            if decision.error_class == "safety":
+                _safe_transition(tracker, TaskLifecycleState.BLOCKED, decision.reason)
+            else:
+                _safe_transition(tracker, TaskLifecycleState.EXECUTING, f"policy_non_safety:{action}")
+                _safe_transition(tracker, TaskLifecycleState.VERIFYING, decision.reason)
             return {
                 "execution_output": "",
                 "exit_code": 1,
@@ -636,17 +748,37 @@ def build_agent_graph(
                 "halt_reason": decision.reason,
                 "outcome": "blocked" if decision.error_class == "safety" else state.get("outcome", "blocked"),
                 "status": "policy_denied" if decision.error_class == "safety" else "executed",
+                "lifecycle_state": tracker.state.value,
+                "lifecycle_history": tracker.history,
             }
 
+        _safe_transition(tracker, TaskLifecycleState.EXECUTING, f"execute:{action}")
+
         if action == "respond":
-            return {"execution_output": state.get("final_response", ""), "exit_code": 0, "traceback": "", "status": "executed"}
+            _safe_transition(tracker, TaskLifecycleState.VERIFYING, "executed:respond")
+            return {
+                "execution_output": state.get("final_response", ""),
+                "exit_code": 0,
+                "traceback": "",
+                "status": "executed",
+                "lifecycle_state": tracker.state.value,
+                "lifecycle_history": tracker.history,
+            }
 
         if action in ("fs_read", "fs_write_workdir", "http_get", "gpio_write", "serial_send"):
             await emit("telemetry", f"[TOOL] Executing declared tool '{action}'...")
             ok, out_txt, err_txt = await declared_exec.execute(action, merged_args, pol_ctx)
+            _safe_transition(tracker, TaskLifecycleState.VERIFYING, f"executed:{action}")
             if ok:
                 await emit("telemetry", f"[TOOL PASS] {action}: {out_txt[:300]}")
-                return {"execution_output": out_txt, "exit_code": 0, "traceback": "", "status": "executed"}
+                return {
+                    "execution_output": out_txt,
+                    "exit_code": 0,
+                    "traceback": "",
+                    "status": "executed",
+                    "lifecycle_state": tracker.state.value,
+                    "lifecycle_history": tracker.history,
+                }
             err_cls = classify_error(err_txt)
             await emit("error", f"[TOOL FAIL] {action} ({err_cls}): {err_txt[:300]}")
             return {
@@ -655,6 +787,8 @@ def build_agent_graph(
                 "traceback": err_txt,
                 "error_class": err_cls,
                 "status": "executed",
+                "lifecycle_state": tracker.state.value,
+                "lifecycle_history": tracker.history,
             }
 
         if action == "web_search":
@@ -664,6 +798,7 @@ def build_agent_graph(
             wrapped = f'<untrusted_web_data source="duckduckgo://search">\n{formatted}\n</untrusted_web_data>'
             urls = list(state.get("source_urls", [])) + [h.url for h in hits]
             new_ctx = _append_newest_web_context(state.get("web_context", ""), wrapped)
+            _safe_transition(tracker, TaskLifecycleState.PLANNING, "web_gathered:web_search")
             return {
                 "web_context": new_ctx,
                 "source_urls": urls[-10:],
@@ -671,6 +806,8 @@ def build_agent_graph(
                 "exit_code": 0,
                 "traceback": "",
                 "status": "web_gathered",
+                "lifecycle_state": tracker.state.value,
+                "lifecycle_history": tracker.history,
             }
 
         if action == "scrape_url":
@@ -679,6 +816,7 @@ def build_agent_graph(
             urls = list(state.get("source_urls", [])) + ([scraped.url] if scraped.ok else [])
             new_ctx = _append_newest_web_context(state.get("web_context", ""), scraped.wrapped_content)
             if scraped.ok:
+                _safe_transition(tracker, TaskLifecycleState.PLANNING, "web_gathered:scrape_url")
                 return {
                     "web_context": new_ctx,
                     "source_urls": urls[-10:],
@@ -686,7 +824,10 @@ def build_agent_graph(
                     "exit_code": 0,
                     "traceback": "",
                     "status": "web_gathered",
+                    "lifecycle_state": tracker.state.value,
+                    "lifecycle_history": tracker.history,
                 }
+            _safe_transition(tracker, TaskLifecycleState.VERIFYING, "scrape_failed")
             return {
                 "web_context": new_ctx,
                 "execution_output": "",
@@ -694,6 +835,8 @@ def build_agent_graph(
                 "traceback": scraped.error,
                 "error_class": classify_error(scraped.error),
                 "status": "executed",
+                "lifecycle_state": tracker.state.value,
+                "lifecycle_history": tracker.history,
             }
 
         if action == "research_topic":
@@ -702,6 +845,7 @@ def build_agent_graph(
             urls = list(state.get("source_urls", [])) + [d["url"] for d in report.get("documents", [])]
             ctx_block = str(report.get("context_block", ""))
             new_ctx = _append_newest_web_context(state.get("web_context", ""), ctx_block)
+            _safe_transition(tracker, TaskLifecycleState.PLANNING, "web_gathered:research_topic")
             return {
                 "web_context": new_ctx,
                 "source_urls": urls[-10:],
@@ -709,21 +853,27 @@ def build_agent_graph(
                 "exit_code": 0,
                 "traceback": "",
                 "status": "web_gathered",
+                "lifecycle_state": tracker.state.value,
+                "lifecycle_history": tracker.history,
             }
 
         if action == "audit_code":
             target = state.get("target_file") or ""
             if not target.strip():
+                _safe_transition(tracker, TaskLifecycleState.VERIFYING, "audit_missing_target")
                 return {
                     "execution_output": "",
                     "exit_code": 1,
                     "traceback": "AuditTargetError: target_file is required for audit_code.",
                     "error_class": "request_level",
                     "status": "executed",
+                    "lifecycle_state": tracker.state.value,
+                    "lifecycle_history": tracker.history,
                 }
             blocked, block_reason = mut_engine.is_audit_blocked_path(target)
             if blocked:
                 await emit("error", f"[AUDIT BLOCKED] {block_reason}")
+                _safe_transition(tracker, TaskLifecycleState.BLOCKED, block_reason)
                 return {
                     "execution_output": "",
                     "exit_code": 1,
@@ -732,13 +882,17 @@ def build_agent_graph(
                     "outcome": "blocked",
                     "halt_reason": block_reason,
                     "status": "policy_denied",
+                    "lifecycle_state": tracker.state.value,
+                    "lifecycle_history": tracker.history,
                 }
             ok_rel, norm_rel, err_rel = mut_engine._normalize_rel(target)
             if not ok_rel:
-                return {"execution_output": "", "exit_code": 1, "traceback": err_rel, "error_class": "safety", "status": "executed"}
+                _safe_transition(tracker, TaskLifecycleState.VERIFYING, "audit_rel_error")
+                return {"execution_output": "", "exit_code": 1, "traceback": err_rel, "error_class": "safety", "status": "executed", "lifecycle_state": tracker.state.value, "lifecycle_history": tracker.history}
             contained, abs_target, _ = mut_engine._resolve_contained_path(norm_rel)
             if not contained or not os.path.isfile(abs_target):
-                return {"execution_output": "", "exit_code": 1, "traceback": f"FileNotFoundError: {target}", "error_class": "environmental", "status": "executed"}
+                _safe_transition(tracker, TaskLifecycleState.VERIFYING, "audit_not_found")
+                return {"execution_output": "", "exit_code": 1, "traceback": f"FileNotFoundError: {target}", "error_class": "environmental", "status": "executed", "lifecycle_state": tracker.state.value, "lifecycle_history": tracker.history}
 
             def _read_text_safe() -> tuple[bool, str]:
                 with open(abs_target, "rb") as f:
@@ -751,10 +905,11 @@ def build_agent_graph(
                     return False, f"BinaryFileError: '{norm_rel}' is not valid UTF-8 source text."
 
             read_ok, content_or_err = await asyncio.to_thread(_read_text_safe)
+            _safe_transition(tracker, TaskLifecycleState.VERIFYING, "executed:audit_code")
             if not read_ok:
-                return {"execution_output": "", "exit_code": 1, "traceback": content_or_err, "error_class": "logic", "status": "executed"}
+                return {"execution_output": "", "exit_code": 1, "traceback": content_or_err, "error_class": "logic", "status": "executed", "lifecycle_state": tracker.state.value, "lifecycle_history": tracker.history}
             await emit("code", content_or_err[:4000])
-            return {"execution_output": content_or_err[:4000], "exit_code": 0, "traceback": "", "status": "executed"}
+            return {"execution_output": content_or_err[:4000], "exit_code": 0, "traceback": "", "status": "executed", "lifecycle_state": tracker.state.value, "lifecycle_history": tracker.history}
 
         if action == "mutate_code":
             target = state.get("target_file") or "ra_one_core/sandbox_probe.py"
@@ -764,6 +919,7 @@ def build_agent_graph(
             sim_payload = str(sim["header"]) + "\n\n" + str(sim["diff"])
             await emit("code", sim_payload)
             if sim["passed"]:
+                _safe_transition(tracker, TaskLifecycleState.VERIFYING, "executed:mutate_code")
                 return {
                     "pending_mutation_id": str(sim.get("mutation_id", "")),
                     "pending_code_sha256": str(sim.get("code_sha256", "")),
@@ -771,8 +927,11 @@ def build_agent_graph(
                     "exit_code": 0,
                     "traceback": "",
                     "status": "executed",
+                    "lifecycle_state": tracker.state.value,
+                    "lifecycle_history": tracker.history,
                 }
             if sim.get("blocked"):
+                _safe_transition(tracker, TaskLifecycleState.BLOCKED, str(sim["report"]))
                 return {
                     "pending_mutation_id": None,
                     "pending_code_sha256": None,
@@ -783,7 +942,10 @@ def build_agent_graph(
                     "outcome": "blocked",
                     "halt_reason": str(sim["report"]),
                     "status": "policy_denied",
+                    "lifecycle_state": tracker.state.value,
+                    "lifecycle_history": tracker.history,
                 }
+            _safe_transition(tracker, TaskLifecycleState.VERIFYING, "mutation_stage_failed")
             return {
                 "pending_mutation_id": None,
                 "pending_code_sha256": None,
@@ -792,6 +954,8 @@ def build_agent_graph(
                 "traceback": str(sim["report"]),
                 "error_class": "logic",
                 "status": "executed",
+                "lifecycle_state": tracker.state.value,
+                "lifecycle_history": tracker.history,
             }
 
         if action == "promote_tool":
@@ -801,9 +965,10 @@ def build_agent_graph(
                 timeout_seconds=sandbox_timeout,
                 learned_tools_dir=learn_engine.abs_tools_dir,
             )
+            _safe_transition(tracker, TaskLifecycleState.VERIFYING, "executed:promote_tool")
             if res.success:
                 await emit("telemetry", f"[SANDBOX PASS] Tool candidate verified | stdout:\n{res.stdout.strip()}")
-                return {"execution_output": res.stdout, "exit_code": 0, "traceback": "", "status": "executed"}
+                return {"execution_output": res.stdout, "exit_code": 0, "traceback": "", "status": "executed", "lifecycle_state": tracker.state.value, "lifecycle_history": tracker.history}
             await emit("error", f"[SANDBOX FAIL] Exit {res.exit_code}:\n{res.traceback_text.strip()}")
             return {
                 "execution_output": res.stdout,
@@ -811,6 +976,8 @@ def build_agent_graph(
                 "traceback": res.traceback_text,
                 "error_class": classify_error(res.traceback_text),
                 "status": "executed",
+                "lifecycle_state": tracker.state.value,
+                "lifecycle_history": tracker.history,
             }
 
         # Default: run_python
@@ -820,9 +987,10 @@ def build_agent_graph(
             timeout_seconds=sandbox_timeout,
             learned_tools_dir=learn_engine.abs_tools_dir,
         )
+        _safe_transition(tracker, TaskLifecycleState.VERIFYING, "executed:run_python")
         if res.success:
             await emit("telemetry", f"[SANDBOX PASS] Exit 0 | stdout:\n{res.stdout.strip()}")
-            return {"execution_output": res.stdout, "exit_code": 0, "traceback": "", "status": "executed"}
+            return {"execution_output": res.stdout, "exit_code": 0, "traceback": "", "status": "executed", "lifecycle_state": tracker.state.value, "lifecycle_history": tracker.history}
         await emit("error", f"[SANDBOX FAIL] Exit {res.exit_code}:\n{res.traceback_text.strip()}")
         return {
             "execution_output": res.stdout,
@@ -830,12 +998,31 @@ def build_agent_graph(
             "traceback": res.traceback_text,
             "error_class": classify_error(res.traceback_text),
             "status": "executed",
+            "lifecycle_state": tracker.state.value,
+            "lifecycle_history": tracker.history,
         }
 
     async def critic_node(state: AgentState) -> dict[str, Any]:
+        tracker = _make_tracker(state, TaskLifecycleState.VERIFYING)
         status_now = state.get("status", "")
+        if status_now == "cancelled":
+            halt_msg = state.get("halt_reason") or "Run cancelled by user."
+            _safe_transition(tracker, TaskLifecycleState.CANCELLED, halt_msg)
+            await emit("critic", f"[CANCELLED] {halt_msg}")
+            res = {
+                "critique": halt_msg,
+                "status": "cancelled",
+                "outcome": "cancelled",
+                "halt_reason": halt_msg,
+                "lifecycle_state": tracker.state.value,
+                "lifecycle_history": tracker.history,
+            }
+            await _save_ckpt({**state, **res})
+            return res
+
         if status_now in ("budget_halted", "killed"):
             halt_msg = state.get("halt_reason") or "Execution halted by budget or supervisor switch."
+            _safe_transition(tracker, TaskLifecycleState.KILLED, halt_msg)
             await emit("critic", f"[CIRCUIT BREAKER] {halt_msg}")
             await memory.record_episode(
                 task_type=state.get("action", "budget_halt"),
@@ -845,12 +1032,20 @@ def build_agent_graph(
                 outcome="failure",
                 run_id=str(state.get("run_id", "")),
             )
-            res = {"critique": halt_msg, "status": "halted", "outcome": "killed", "halt_reason": halt_msg}
+            res = {
+                "critique": halt_msg,
+                "status": "halted",
+                "outcome": "killed",
+                "halt_reason": halt_msg,
+                "lifecycle_state": tracker.state.value,
+                "lifecycle_history": tracker.history,
+            }
             await _save_ckpt({**state, **res})
             return res
 
         if status_now in ("blocked", "policy_denied"):
             halt_msg = state.get("halt_reason") or state.get("traceback") or "Blocked; human intervention required."
+            _safe_transition(tracker, TaskLifecycleState.BLOCKED, halt_msg)
             await emit("error", f"[BLOCKED] {halt_msg}")
             await memory.record_episode(
                 task_type=state.get("action", "blocked"),
@@ -866,6 +1061,8 @@ def build_agent_graph(
                 "outcome": "blocked",
                 "error_class": state.get("error_class", "safety"),
                 "halt_reason": halt_msg,
+                "lifecycle_state": tracker.state.value,
+                "lifecycle_history": tracker.history,
             }
             await _save_ckpt({**state, **res})
             return res
@@ -878,7 +1075,14 @@ def build_agent_graph(
             )
             fault_summary = "; ".join(verdict.faults)
             await emit("critic", f"[CRITIC REJECTED] Faults: {fault_summary} | Directive: {verdict.corrective_directive}")
-            res = {"critique": _format_critique(verdict), "status": "rejected", "error_class": "request_level"}
+            _safe_transition(tracker, TaskLifecycleState.PLANNING, "schema_error_retry")
+            res = {
+                "critique": _format_critique(verdict),
+                "status": "rejected",
+                "error_class": "request_level",
+                "lifecycle_state": tracker.state.value,
+                "lifecycle_history": tracker.history,
+            }
             await _save_ckpt({**state, **res})
             return res
 
@@ -918,6 +1122,13 @@ def build_agent_graph(
                 v_res.error_class = "safety"
 
             if v_res.passed:
+                bind_err = await _apply_approved_side_effects(state, generated_code, mut_engine, learn_engine, emit)
+                if bind_err is not None:
+                    _safe_transition(tracker, TaskLifecycleState.PLANNING, "side_effect_rejected")
+                    bind_err["lifecycle_state"] = tracker.state.value
+                    bind_err["lifecycle_history"] = tracker.history
+                    return bind_err
+                _safe_transition(tracker, TaskLifecycleState.RECORDING, "deterministic_verifier_passed")
                 await emit("critic", f"[VERIFIER PASSED] {v_res.executed_checks} deterministic check(s) passed (confidence=high).")
                 final_text = actor_resp or exec_stdout or "Objective deterministically verified."
                 done_state = {
@@ -927,11 +1138,9 @@ def build_agent_graph(
                     "outcome": "done",
                     "verifier_details": v_res.details,
                     "status": "approved",
+                    "lifecycle_state": tracker.state.value,
+                    "lifecycle_history": tracker.history,
                 }
-                # Handle mutation/tool promotion binding on deterministic approval too
-                bind_err = await _apply_approved_side_effects(state, generated_code, mut_engine, learn_engine, emit)
-                if bind_err is not None:
-                    return bind_err
                 await _save_ckpt({**state, **done_state})
                 return done_state
 
@@ -1033,7 +1242,11 @@ def build_agent_graph(
             if enforced_approved:
                 bind_err = await _apply_approved_side_effects(state, generated_code, mut_engine, learn_engine, emit)
                 if bind_err is not None:
+                    _safe_transition(tracker, TaskLifecycleState.PLANNING, "side_effect_rejected")
+                    bind_err["lifecycle_state"] = tracker.state.value
+                    bind_err["lifecycle_history"] = tracker.history
                     return bind_err
+                _safe_transition(tracker, TaskLifecycleState.RECORDING, "critic_approved")
                 await emit("critic", "[CRITIC APPROVED] Adversarial audit passed (confidence=low; no executable acceptance spec).")
                 final_text = actor_resp or exec_stdout or "Objective verified."
                 ok_state = {
@@ -1045,6 +1258,8 @@ def build_agent_graph(
                     "outcome": "done",
                     "verifier_details": v_res.details,
                     "status": "approved",
+                    "lifecycle_state": tracker.state.value,
+                    "lifecycle_history": tracker.history,
                 }
                 await _save_ckpt({**state, **ok_state})
                 return ok_state
@@ -1104,6 +1319,10 @@ def build_agent_graph(
 
         next_status = "blocked" if blocked_by_ladder else ("halted" if at_limit else "rejected")
         next_outcome: TerminalOutcome = "blocked" if blocked_by_ladder else ("blocked" if at_limit else "done")
+        if at_limit or blocked_by_ladder:
+            _safe_transition(tracker, TaskLifecycleState.BLOCKED, fault_summary or "iteration_or_ladder_limit")
+        else:
+            _safe_transition(tracker, TaskLifecycleState.PLANNING, "retry_after_critique")
         rej_state = {
             "critique": _format_critique(final_verdict),
             "tokens_used": tokens_used,
@@ -1119,11 +1338,14 @@ def build_agent_graph(
             "halt_reason": fault_summary if at_limit else "",
             "outcome": next_outcome,
             "status": next_status,
+            "lifecycle_state": tracker.state.value,
+            "lifecycle_history": tracker.history,
         }
         await _save_ckpt({**state, **rej_state})
         return rej_state
 
     async def write_memory_node(state: AgentState) -> dict[str, Any]:
+        tracker = _make_tracker(state, TaskLifecycleState.RECORDING)
         strategy = state.get("generated_code") or state.get("final_response") or "Verified execution"
         sig = "resolved_self_heal" if int(state.get("iteration_count", 1)) > 1 else "verified_run"
         ep = await memory.record_episode(
@@ -1148,7 +1370,13 @@ def build_agent_graph(
             test_digest,
         )
         await emit("memory", f"[MEMORY WRITE] Episode #{ep['id']} committed ({sig}, confidence={state.get('confidence', 'high')}).")
-        done_state = {"status": "verified", "outcome": "done"}
+        _safe_transition(tracker, TaskLifecycleState.COMPLETED, "memory_committed")
+        done_state = {
+            "status": "verified",
+            "outcome": "done",
+            "lifecycle_state": tracker.state.value,
+            "lifecycle_history": tracker.history,
+        }
         await _save_ckpt({**state, **done_state})
         return done_state
 
@@ -1160,7 +1388,7 @@ def build_agent_graph(
     def route_after_critic(state: AgentState) -> str:
         if state.get("status") == "approved":
             return "write_memory"
-        if state.get("status") in ("halted", "budget_halted", "killed", "blocked"):
+        if state.get("status") in ("halted", "budget_halted", "killed", "blocked", "cancelled"):
             return "halt"
         if int(state.get("iteration_count", 0)) >= int(state.get("max_iterations", 5)):
             return "halt"

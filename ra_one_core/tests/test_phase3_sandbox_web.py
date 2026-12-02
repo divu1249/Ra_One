@@ -21,6 +21,8 @@ from web_engine import (  # noqa: E402
 class Phase3SandboxAndWebTests(unittest.TestCase):
     def setUp(self) -> None:
         self._saved_env = dict(os.environ)
+        os.environ["RA_ONE_SANDBOX_BACKEND"] = "subprocess"
+        os.environ["RA_ONE_ALLOW_INSECURE_SUBPROCESS"] = "true"
 
     def tearDown(self) -> None:
         os.environ.clear()
@@ -251,9 +253,11 @@ class Phase3SandboxAndWebTests(unittest.TestCase):
             return _FakeProc()
 
         bw = sandbox.BubblewrapSandboxBackend()
-        with patch("asyncio.create_subprocess_exec", side_effect=_fake_exec):
+        with patch("sandbox.shutil.which", return_value="/usr/bin/bwrap"), patch(
+            "asyncio.create_subprocess_exec", side_effect=_fake_exec
+        ):
             res_bw = asyncio.run(bw.execute_python("print('bw')", timeout_seconds=5))
-        self.assertTrue(res_bw.success)
+        self.assertTrue(res_bw.success, res_bw.traceback_text)
         self.assertIn("--unshare-all", captured["cmd"])
         self.assertIn("--clearenv", captured["cmd"])
 

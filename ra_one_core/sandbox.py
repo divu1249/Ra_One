@@ -1,6 +1,9 @@
+import ast
 import asyncio
+import hashlib
 import json
 import os
+import secrets
 import shutil
 import signal
 import sys
@@ -9,7 +12,7 @@ import urllib.error
 import urllib.request
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Optional
+from typing import Any, Optional
 
 try:
     import resource  # POSIX resource limits
@@ -54,16 +57,104 @@ def _truncate_output(text: str, limit: int = MAX_SANDBOX_OUTPUT_CHARS) -> str:
     return text[:limit] + f"\n... [truncated {len(text) - limit} chars]"
 
 
-def _collect_learned_tool_sources(learned_tools_dir: Optional[str]) -> dict[str, str]:
+def _load_authorized_learned_tool_names(learned_tools_dir: Optional[str]) -> Optional[set[str]]:
+    if not learned_tools_dir:
+        return None
+    reg_path = os.path.join(learned_tools_dir, "registry.json")
+    if not os.path.isfile(reg_path):
+        return None
+    try:
+        with open(reg_path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        if not isinstance(data, list):
+            return set()
+        authorized: set[str] = set()
+        for item in data:
+            if not isinstance(item, dict) or not item.get("name"):
+                continue
+            fname = f"{str(item['name']).strip()}.py"
+            expected_sha = str(item.get("file_sha256") or "").strip()
+            if expected_sha:
+                tool_path = os.path.join(learned_tools_dir, fname)
+                if not os.path.isfile(tool_path):
+                    continue
+                with open(tool_path, "r", encoding="utf-8") as tf:
+                    actual_sha = hashlib.sha256(tf.read().encode("utf-8")).hexdigest()
+                if actual_sha != expected_sha:
+                    continue
+            authorized.add(fname)
+        return authorized
+    except Exception:
+        return set()
+
+
+def _extract_requested_learned_tools(code: str) -> tuple[bool, set[str]]:
+    """Inspect Python AST to determine which tools.learned.* modules are explicitly requested."""
+    requested: set[str] = set()
+    include_all_authorized = False
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return False, requested
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                name = alias.name or ""
+                if name == "tools.learned" or name == "tools":
+                    include_all_authorized = True
+                elif name.startswith("tools.learned."):
+                    mod = name[len("tools.learned.") :].split(".", 1)[0]
+                    if mod:
+                        requested.add(f"{mod}.py")
+        elif isinstance(node, ast.ImportFrom):
+            mod_name = node.module or ""
+            if mod_name == "tools.learned":
+                for alias in node.names:
+                    if alias.name == "*":
+                        include_all_authorized = True
+                    else:
+                        requested.add(f"{alias.name}.py")
+            elif mod_name.startswith("tools.learned."):
+                mod = mod_name[len("tools.learned.") :].split(".", 1)[0]
+                if mod:
+                    requested.add(f"{mod}.py")
+    return include_all_authorized, requested
+
+
+def _collect_learned_tool_sources(
+    learned_tools_dir: Optional[str],
+    code: Optional[str] = None,
+    requested_tools: Optional[set[str]] = None,
+) -> dict[str, str]:
     sources: dict[str, str] = {}
     if not learned_tools_dir or not os.path.isdir(learned_tools_dir):
         return sources
-    for fname in os.listdir(learned_tools_dir):
-        if fname.endswith(".py") and fname != "__init__.py":
-            src = os.path.join(learned_tools_dir, fname)
-            if os.path.isfile(src):
-                with open(src, "r", encoding="utf-8", errors="replace") as handle:
-                    sources[fname] = handle.read()
+
+    authorized = _load_authorized_learned_tool_names(learned_tools_dir)
+    include_all = code is None and requested_tools is None
+    want_names: set[str] = set()
+    if requested_tools is not None:
+        want_names |= {f"{n}.py" if not n.endswith(".py") else n for n in requested_tools}
+    if code is not None:
+        want_all, ast_mods = _extract_requested_learned_tools(code)
+        include_all = include_all or want_all
+        want_names |= ast_mods
+
+    if not include_all and not want_names:
+        return sources
+
+    for fname in sorted(os.listdir(learned_tools_dir)):
+        if not (fname.endswith(".py") and fname != "__init__.py"):
+            continue
+        if authorized is not None and fname not in authorized:
+            continue
+        if not include_all and fname not in want_names:
+            continue
+        src = os.path.join(learned_tools_dir, fname)
+        if os.path.isfile(src):
+            with open(src, "r", encoding="utf-8", errors="replace") as handle:
+                sources[fname] = handle.read()
     return sources
 
 
@@ -79,7 +170,11 @@ def _populate_work_dir(
     effective_root = runner_work_dir or work_dir
     effective_script = os.path.join(effective_root, "sandbox_task.py")
 
-    sources = learned_tool_sources if learned_tool_sources is not None else _collect_learned_tool_sources(learned_tools_dir)
+    sources = (
+        learned_tool_sources
+        if learned_tool_sources is not None
+        else _collect_learned_tool_sources(learned_tools_dir, code=code)
+    )
     if sources:
         dest_tools_dir = os.path.join(work_dir, "tools", "learned")
         os.makedirs(dest_tools_dir, exist_ok=True)
@@ -140,6 +235,16 @@ def _make_posix_preexec(timeout_seconds: int):
                 pass
 
     return _apply_limits
+
+
+def _make_session_preexec():
+    if os.name != "posix":
+        return None
+
+    def _new_sess() -> None:
+        os.setsid()
+
+    return _new_sess
 
 
 async def _read_stream_capped(stream: Optional[asyncio.StreamReader], max_bytes: int = MAX_SANDBOX_CAPTURE_BYTES) -> tuple[bytes, bool]:
@@ -269,6 +374,9 @@ class BubblewrapSandboxBackend(SandboxBackend):
         timeout_seconds: int = 10,
         learned_tools_dir: Optional[str] = None,
     ) -> SandboxResult:
+        if not shutil.which("bwrap"):
+            msg = "BubblewrapSandboxError: 'bwrap' binary not found; refusing to downgrade isolation."
+            return SandboxResult(success=False, stdout="", stderr=msg, exit_code=1, traceback_text=msg)
         bwrap_bin = shutil.which("bwrap") or "bwrap"
         with tempfile.TemporaryDirectory(prefix="raone_bwrap_") as work_dir:
             _populate_work_dir(
@@ -309,11 +417,12 @@ class BubblewrapSandboxBackend(SandboxBackend):
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                     env={"PATH": "/usr/local/bin:/usr/bin:/bin"},
+                    preexec_fn=_make_session_preexec(),
                 )
                 stdout, stderr, rc, timed_out = await _run_bounded_subprocess(
                     proc,
                     timeout_seconds=float(max(1, timeout_seconds) + 2),
-                    use_process_group_kill=False,
+                    use_process_group_kill=True,
                 )
                 if timed_out:
                     msg = "ExecutionError: Bubblewrap sandbox exceeded timeout limit."
@@ -336,12 +445,31 @@ class DockerSandboxBackend(SandboxBackend):
     def __init__(self, image: Optional[str] = None) -> None:
         self.image = (image or os.getenv("RA_ONE_SANDBOX_IMAGE", "python:3.11-slim")).strip()
 
+    async def _cleanup_container(self, container_name: str) -> None:
+        if not shutil.which("docker"):
+            return
+        try:
+            rm_proc = await asyncio.create_subprocess_exec(
+                "docker",
+                "rm",
+                "-f",
+                container_name,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+                env={"PATH": os.getenv("PATH", "/usr/local/bin:/usr/bin:/bin")},
+            )
+            await asyncio.wait_for(rm_proc.wait(), timeout=5.0)
+        except Exception:
+            pass
+
     async def execute_python(
         self,
         code: str,
         timeout_seconds: int = 10,
         learned_tools_dir: Optional[str] = None,
     ) -> SandboxResult:
+        exec_id = secrets.token_hex(6)
+        container_name = f"raone_sb_{exec_id}"
         with tempfile.TemporaryDirectory(prefix="raone_dkr_") as work_dir:
             _populate_work_dir(work_dir, code, learned_tools_dir=learned_tools_dir, runner_work_dir="/sandbox")
             os.chmod(work_dir, 0o755)
@@ -351,6 +479,10 @@ class DockerSandboxBackend(SandboxBackend):
                 "docker",
                 "run",
                 "--rm",
+                "--name",
+                container_name,
+                "--label",
+                f"raone.exec_id={exec_id}",
                 "--network",
                 "none",
                 "--read-only",
@@ -380,19 +512,23 @@ class DockerSandboxBackend(SandboxBackend):
                 "/sandbox/_raone_runner.py",
             ]
 
+            timed_out = False
+            failed_or_aborted = False
             try:
                 proc = await asyncio.create_subprocess_exec(
                     *cmd,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                     env={"PATH": os.getenv("PATH", "/usr/local/bin:/usr/bin:/bin")},
+                    preexec_fn=_make_session_preexec(),
                 )
                 stdout, stderr, rc, timed_out = await _run_bounded_subprocess(
                     proc,
                     timeout_seconds=float(max(1, timeout_seconds) + 5),
-                    use_process_group_kill=False,
+                    use_process_group_kill=True,
                 )
                 if timed_out:
+                    failed_or_aborted = True
                     msg = "ExecutionError: Docker sandbox exceeded timeout limit."
                     return SandboxResult(success=False, stdout="", stderr=msg, exit_code=124, traceback_text=msg)
                 return SandboxResult(
@@ -402,9 +538,15 @@ class DockerSandboxBackend(SandboxBackend):
                     exit_code=rc,
                     traceback_text=stderr if rc != 0 else "",
                 )
-            except Exception as exc:
+            except BaseException as exc:
+                failed_or_aborted = True
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
                 msg = f"DockerSandboxCrash: {str(exc)}"
                 return SandboxResult(success=False, stdout="", stderr=msg, exit_code=1, traceback_text=msg)
+            finally:
+                if timed_out or failed_or_aborted:
+                    await self._cleanup_container(container_name)
 
 
 class RemoteSandboxBackend(SandboxBackend):
@@ -421,22 +563,31 @@ class RemoteSandboxBackend(SandboxBackend):
         code: str,
         timeout_seconds: int = 10,
         learned_tools_dir: Optional[str] = None,
+        requested_tools: Optional[set[str]] = None,
     ) -> SandboxResult:
         if not self.endpoint_url:
             msg = "RemoteSandboxError: RA_ONE_SANDBOX_URL is not configured."
+            return SandboxResult(success=False, stdout="", stderr=msg, exit_code=1, traceback_text=msg)
+        if not self.shared_secret:
+            msg = "RemoteSandboxAuthError: RA_ONE_SANDBOX_SECRET is required for authenticated remote sandbox execution."
             return SandboxResult(success=False, stdout="", stderr=msg, exit_code=1, traceback_text=msg)
 
         payload = {
             "code": code,
             "timeout_seconds": max(1, int(timeout_seconds)),
-            "learned_tools": _collect_learned_tool_sources(learned_tools_dir),
+            "learned_tools": _collect_learned_tool_sources(
+                learned_tools_dir,
+                code=code,
+                requested_tools=requested_tools,
+            ),
         }
         raw_body = json.dumps(payload).encode("utf-8")
 
         def _post_sync() -> dict[str, object]:
-            headers = {"Content-Type": "application/json"}
-            if self.shared_secret:
-                headers["X-Sandbox-Token"] = self.shared_secret
+            headers = {
+                "Content-Type": "application/json",
+                "X-Sandbox-Token": self.shared_secret,
+            }
             req = urllib.request.Request(self.endpoint_url, data=raw_body, headers=headers, method="POST")
             with urllib.request.urlopen(req, timeout=float(max(1, timeout_seconds) + 5)) as resp:
                 return json.loads(resp.read().decode("utf-8"))
@@ -455,8 +606,29 @@ class RemoteSandboxBackend(SandboxBackend):
             msg = f"RemoteSandboxHTTP {exc.code}: {detail}"
             return SandboxResult(success=False, stdout="", stderr=msg, exit_code=1, traceback_text=msg)
         except Exception as exc:
-            msg = f"RemoteSandboxError: {str(exc)}"
+            msg = f"RemoteSandboxError: {type(exc).__name__}"
             return SandboxResult(success=False, stdout="", stderr=msg, exit_code=1, traceback_text=msg)
+
+
+class UnconfiguredSandboxBackend(SandboxBackend):
+    """Fail-closed backend returned when no isolated sandbox is configured and insecure fallback is disabled."""
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+
+    async def execute_python(
+        self,
+        code: str,
+        timeout_seconds: int = 10,
+        learned_tools_dir: Optional[str] = None,
+    ) -> SandboxResult:
+        return SandboxResult(
+            success=False,
+            stdout="",
+            stderr=self.reason,
+            exit_code=1,
+            traceback_text=self.reason,
+        )
 
 
 def _discover_default_learned_tools_dir() -> Optional[str]:
@@ -467,17 +639,64 @@ def _discover_default_learned_tools_dir() -> Optional[str]:
     return None
 
 
+def _is_insecure_subprocess_allowed() -> bool:
+    return os.getenv("RA_ONE_ALLOW_INSECURE_SUBPROCESS", "false").strip().lower() == "true"
+
+
 def select_sandbox_backend() -> SandboxBackend:
-    mode = os.getenv("RA_ONE_SANDBOX_BACKEND", "auto").strip().lower()
-    if mode == "remote" or (mode == "auto" and os.getenv("RA_ONE_SANDBOX_URL", "").strip()):
+    mode = os.getenv("RA_ONE_SANDBOX_BACKEND", "remote").strip().lower() or "remote"
+    if mode == "remote":
         return RemoteSandboxBackend()
     if mode == "bubblewrap":
         return BubblewrapSandboxBackend()
     if mode == "docker":
         return DockerSandboxBackend()
-    if mode == "auto" and shutil.which("docker") and os.path.exists("/var/run/docker.sock"):
-        return DockerSandboxBackend()
-    return SubprocessSandboxBackend()
+    if mode == "subprocess":
+        if _is_insecure_subprocess_allowed():
+            return SubprocessSandboxBackend()
+        return UnconfiguredSandboxBackend(
+            "SandboxSecurityError: Subprocess sandbox requires RA_ONE_ALLOW_INSECURE_SUBPROCESS=true."
+        )
+    if mode == "auto":
+        if os.getenv("RA_ONE_SANDBOX_URL", "").strip():
+            return RemoteSandboxBackend()
+        if shutil.which("bwrap"):
+            return BubblewrapSandboxBackend()
+        if shutil.which("docker") and os.path.exists("/var/run/docker.sock"):
+            return DockerSandboxBackend()
+        if _is_insecure_subprocess_allowed():
+            return SubprocessSandboxBackend()
+        return UnconfiguredSandboxBackend(
+            "SandboxSecurityError: No isolated sandbox backend available; refusing silent downgrade to subprocess."
+        )
+    return UnconfiguredSandboxBackend(f"SandboxSecurityError: Unknown RA_ONE_SANDBOX_BACKEND '{mode}'.")
+
+
+def get_sandbox_diagnostics() -> dict[str, Any]:
+    backend = select_sandbox_backend()
+    backend_name = type(backend).__name__
+    isolated = isinstance(backend, (RemoteSandboxBackend, BubblewrapSandboxBackend, DockerSandboxBackend))
+    ready = True
+    if isinstance(backend, UnconfiguredSandboxBackend):
+        ready = False
+    elif isinstance(backend, RemoteSandboxBackend):
+        ready = bool(backend.endpoint_url and backend.shared_secret)
+    elif isinstance(backend, BubblewrapSandboxBackend):
+        ready = bool(shutil.which("bwrap"))
+    elif isinstance(backend, DockerSandboxBackend):
+        ready = bool(shutil.which("docker") and os.path.exists("/var/run/docker.sock"))
+
+    return {
+        "ready": ready,
+        "backend": backend_name,
+        "mode": os.getenv("RA_ONE_SANDBOX_BACKEND", "remote").strip().lower() or "remote",
+        "isolated": isolated,
+        "insecure_subprocess_allowed": _is_insecure_subprocess_allowed(),
+        "remote_url_configured": bool(os.getenv("RA_ONE_SANDBOX_URL", "").strip()),
+        "remote_secret_configured": bool(os.getenv("RA_ONE_SANDBOX_SECRET", "").strip()),
+        "python_executable": sys.executable,
+        "timeout_seconds": int(os.getenv("SANDBOX_TIMEOUT_SECONDS", "10")),
+    }
 
 
 async def run_python_sandbox_async(

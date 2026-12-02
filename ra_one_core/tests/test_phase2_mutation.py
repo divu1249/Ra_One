@@ -15,16 +15,16 @@ from mutation_engine import LedgerCorruptError, MutationEngine  # noqa: E402
 
 class Phase2MutationSecurityTests(unittest.TestCase):
     def setUp(self) -> None:
-        self._orig_live = os.environ.get("ALLOW_LIVE_MUTATIONS")
+        self._saved_env = dict(os.environ)
+        os.environ["RA_ONE_SANDBOX_BACKEND"] = "subprocess"
+        os.environ["RA_ONE_ALLOW_INSECURE_SUBPROCESS"] = "true"
         self.tmp_dir = tempfile.TemporaryDirectory(prefix="raone_p2_")
         self.base = self.tmp_dir.name
         self.engine = MutationEngine(base_dir=self.base, approval_secret=b"test-hmac-secret-32bytes-minimum")
 
     def tearDown(self) -> None:
-        if self._orig_live is None:
-            os.environ.pop("ALLOW_LIVE_MUTATIONS", None)
-        else:
-            os.environ["ALLOW_LIVE_MUTATIONS"] = self._orig_live
+        os.environ.clear()
+        os.environ.update(self._saved_env)
         self.tmp_dir.cleanup()
 
     def test_kernel_locks_block_bypasses_and_outside_allowlist(self) -> None:

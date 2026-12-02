@@ -54,6 +54,8 @@ class TenTaskVerifierBenchmarkTests(unittest.TestCase):
         for k in ("GEMINI_API_KEY", "GROQ_API_KEY", "DEEPSEEK_API_KEY", "OPENROUTER_API_KEY", "LOCAL_LLM_URL"):
             os.environ.pop(k, None)
         os.environ["GEMINI_API_KEY"] = "bench-gem-key"
+        os.environ["RA_ONE_SANDBOX_BACKEND"] = "subprocess"
+        os.environ["RA_ONE_ALLOW_INSECURE_SUBPROCESS"] = "true"
 
     def tearDown(self) -> None:
         os.environ.clear()

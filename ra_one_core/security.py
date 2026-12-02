@@ -168,3 +168,34 @@ class ConcurrencyLimiter:
         with self._lock:
             if self._active > 0:
                 self._active -= 1
+
+
+def generate_runner_secret(num_bytes: int = 32) -> str:
+    """Generate a dedicated high-entropy secret for sandbox_runner (never derived from API token)."""
+    import secrets as _secrets
+
+    return _secrets.token_urlsafe(max(24, int(num_bytes)))
+
+
+def validate_startup_config(env: Optional[Mapping[str, str]] = None) -> list[str]:
+    """Check required production security settings at startup without exposing secret values."""
+    src = env if env is not None else os.environ
+    issues: list[str] = []
+
+    if not (src.get("RA_ONE_API_TOKEN") or "").strip():
+        issues.append("RA_ONE_API_TOKEN is empty; protected HTTP endpoints will fail closed (401).")
+
+    sb_mode = (src.get("RA_ONE_SANDBOX_BACKEND") or "remote").strip().lower()
+    if sb_mode == "remote":
+        if not (src.get("RA_ONE_SANDBOX_URL") or "").strip():
+            issues.append("RA_ONE_SANDBOX_URL is missing for remote sandbox backend.")
+        if not (src.get("RA_ONE_SANDBOX_SECRET") or "").strip():
+            issues.append("RA_ONE_SANDBOX_SECRET is missing; remote sandbox execution will fail closed.")
+
+    live_mut = (src.get("ALLOW_LIVE_MUTATIONS") or "false").strip().lower() == "true"
+    req_app = (src.get("RA_ONE_REQUIRE_PERSISTENT_APPROVAL_SECRET") or "false").strip().lower() == "true"
+    if (live_mut or req_app) and not (src.get("RA_ONE_APPROVAL_SECRET") or "").strip():
+        issues.append("RA_ONE_APPROVAL_SECRET is missing while live or durable staged mutations are enabled.")
+
+    return issues
+

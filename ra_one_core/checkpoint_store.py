@@ -9,17 +9,38 @@ from typing import Any, Optional
 
 OUTCOME_EXIT_CODES: dict[str, int] = {
     "done": 0,
+    "failed": 1,
     "blocked": 2,
     "budget": 3,
     "killed": 4,
+    "cancelled": 5,
+    "config_error": 6,
+}
+
+_OUTCOME_DEFAULT_LIFECYCLE: dict[str, str] = {
+    "done": "COMPLETED",
+    "failed": "FAILED",
+    "blocked": "BLOCKED",
+    "budget": "KILLED",
+    "killed": "KILLED",
+    "cancelled": "CANCELLED",
+    "config_error": "FAILED",
 }
 
 
 def resolve_exit_code(outcome: str, kill_reason: str = "") -> int:
     if outcome == "done":
         return 0
+    if outcome == "failed":
+        return 1
     if outcome == "blocked":
         return 2
+    if outcome == "budget":
+        return 3
+    if outcome == "cancelled":
+        return 5
+    if outcome == "config_error":
+        return 6
     if outcome == "killed":
         lower = kill_reason.lower()
         if "budget" in lower or "iteration" in lower or "token" in lower or "wall-clock" in lower or "usd" in lower:
@@ -55,6 +76,8 @@ class CheckpointStore:
                         state_json TEXT NOT NULL DEFAULT '{}',
                         status TEXT NOT NULL DEFAULT 'running',
                         outcome TEXT NOT NULL DEFAULT 'running',
+                        lifecycle_state TEXT NOT NULL DEFAULT 'CREATED',
+                        cancelled INTEGER NOT NULL DEFAULT 0,
                         confidence TEXT NOT NULL DEFAULT 'high',
                         exit_code INTEGER NOT NULL DEFAULT 0,
                         kill_reason TEXT NOT NULL DEFAULT '',
@@ -66,6 +89,11 @@ class CheckpointStore:
                     )
                     """
                 )
+                cols = {r[1] for r in conn.execute("PRAGMA table_info(runs)").fetchall()}
+                if "lifecycle_state" not in cols:
+                    conn.execute("ALTER TABLE runs ADD COLUMN lifecycle_state TEXT NOT NULL DEFAULT 'CREATED'")
+                if "cancelled" not in cols:
+                    conn.execute("ALTER TABLE runs ADD COLUMN cancelled INTEGER NOT NULL DEFAULT 0")
                 conn.execute(
                     """
                     CREATE TABLE IF NOT EXISTS run_logs (
@@ -94,15 +122,17 @@ class CheckpointStore:
     ) -> str:
         rid = run_id or self.new_run_id()
         now = time.time()
+        init_st = initial_state or {}
+        lifecycle = str(init_st.get("lifecycle_state", "CREATED"))
         with contextlib.closing(self._connect()) as conn:
             with conn:
                 conn.execute(
                     """
                     INSERT OR REPLACE INTO runs (
                         run_id, task, acceptance_json, policy_json, budgets_json, state_json,
-                        status, outcome, confidence, exit_code, kill_reason,
+                        status, outcome, lifecycle_state, cancelled, confidence, exit_code, kill_reason,
                         iteration_count, tokens_used, cost_usd, started_wall_ts, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, 'running', 'running', 'high', 0, '', ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, 'running', 'running', ?, 0, 'high', 0, '', ?, ?, ?, ?, ?)
                     """,
                     (
                         rid,
@@ -110,10 +140,11 @@ class CheckpointStore:
                         json.dumps(acceptance or {}),
                         json.dumps(policy or {}),
                         json.dumps(budgets or {}),
-                        json.dumps(initial_state or {}),
-                        int((initial_state or {}).get("iteration_count", 0)),
-                        int((initial_state or {}).get("tokens_used", 0)),
-                        float((initial_state or {}).get("cost_usd", 0.0)),
+                        json.dumps(init_st),
+                        lifecycle,
+                        int(init_st.get("iteration_count", 0)),
+                        int(init_st.get("tokens_used", 0)),
+                        float(init_st.get("cost_usd", 0.0)),
                         now,
                         now,
                     ),
@@ -124,6 +155,7 @@ class CheckpointStore:
         now = time.time()
         serializable = dict(state)
         serializable.pop("started_at", None)  # monotonic clock isn't cross-process; elapsed_seconds is saved
+        lifecycle = str(state.get("lifecycle_state") or "PLANNING")
         with contextlib.closing(self._connect()) as conn:
             with conn:
                 conn.execute(
@@ -131,6 +163,7 @@ class CheckpointStore:
                     UPDATE runs
                     SET state_json = ?,
                         status = ?,
+                        lifecycle_state = ?,
                         iteration_count = ?,
                         tokens_used = ?,
                         cost_usd = ?,
@@ -142,6 +175,7 @@ class CheckpointStore:
                     (
                         json.dumps(serializable),
                         str(state.get("status", "running")),
+                        lifecycle,
                         int(state.get("iteration_count", 0)),
                         int(state.get("tokens_used", 0)),
                         float(state.get("cost_usd", 0.0)),
@@ -159,20 +193,26 @@ class CheckpointStore:
         confidence: str = "high",
         kill_reason: str = "",
         state: Optional[dict[str, Any]] = None,
+        lifecycle_state: Optional[str] = None,
     ) -> int:
         exit_code = resolve_exit_code(outcome, kill_reason)
         now = time.time()
+        resolved_lifecycle = lifecycle_state or (
+            str(state.get("lifecycle_state")) if state and state.get("lifecycle_state") else _OUTCOME_DEFAULT_LIFECYCLE.get(outcome, "BLOCKED")
+        )
         with contextlib.closing(self._connect()) as conn:
             with conn:
                 if state is not None:
                     serializable = dict(state)
                     serializable.pop("started_at", None)
+                    serializable["lifecycle_state"] = resolved_lifecycle
                     conn.execute(
                         """
                         UPDATE runs
                         SET state_json = ?,
                             status = ?,
                             outcome = ?,
+                            lifecycle_state = ?,
                             confidence = ?,
                             exit_code = ?,
                             kill_reason = ?,
@@ -186,6 +226,7 @@ class CheckpointStore:
                             json.dumps(serializable),
                             str(state.get("status", outcome)),
                             outcome,
+                            resolved_lifecycle,
                             confidence,
                             exit_code,
                             kill_reason[:500],
@@ -200,19 +241,58 @@ class CheckpointStore:
                     conn.execute(
                         """
                         UPDATE runs
-                        SET status = ?, outcome = ?, confidence = ?, exit_code = ?, kill_reason = ?, updated_at = ?
+                        SET status = ?, outcome = ?, lifecycle_state = ?, confidence = ?, exit_code = ?, kill_reason = ?, updated_at = ?
                         WHERE run_id = ?
                         """,
-                        (outcome, outcome, confidence, exit_code, kill_reason[:500], now, run_id),
+                        (outcome, outcome, resolved_lifecycle, confidence, exit_code, kill_reason[:500], now, run_id),
                     )
         return exit_code
+
+    def request_cancel(self, run_id: str, reason: str = "user_cancelled") -> bool:
+        now = time.time()
+        with contextlib.closing(self._connect()) as conn:
+            with conn:
+                row = conn.execute("SELECT outcome FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+                if not row:
+                    return False
+                current_outcome = str(row[0] or "")
+                if current_outcome == "running":
+                    conn.execute(
+                        """
+                        UPDATE runs
+                        SET cancelled = 1,
+                            lifecycle_state = 'CANCELLED',
+                            kill_reason = ?,
+                            updated_at = ?
+                        WHERE run_id = ?
+                        """,
+                        (reason[:500], now, run_id),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE runs SET cancelled = 1, updated_at = ? WHERE run_id = ?",
+                        (now, run_id),
+                    )
+                return True
+
+    def is_cancelled(self, run_id: str) -> bool:
+        if not run_id:
+            return False
+        with contextlib.closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT cancelled, lifecycle_state, outcome FROM runs WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+            if not row:
+                return False
+            return bool(row[0]) or row[1] == "CANCELLED" or row[2] == "cancelled"
 
     def load_checkpoint(self, run_id: str) -> Optional[dict[str, Any]]:
         with contextlib.closing(self._connect()) as conn:
             row = conn.execute(
                 """
                 SELECT run_id, task, acceptance_json, policy_json, budgets_json, state_json,
-                       status, outcome, confidence, exit_code, kill_reason,
+                       status, outcome, lifecycle_state, cancelled, confidence, exit_code, kill_reason,
                        iteration_count, tokens_used, cost_usd, started_wall_ts, updated_at
                 FROM runs WHERE run_id = ?
                 """,
@@ -229,47 +309,61 @@ class CheckpointStore:
                 "state": json.loads(row[5] or "{}"),
                 "status": row[6],
                 "outcome": row[7],
-                "confidence": row[8],
-                "exit_code": row[9],
-                "kill_reason": row[10],
-                "iteration_count": row[11],
-                "tokens_used": row[12],
-                "cost_usd": row[13],
-                "started_wall_ts": row[14],
-                "updated_at": row[15],
+                "lifecycle_state": row[8],
+                "cancelled": bool(row[9]),
+                "confidence": row[10],
+                "exit_code": row[11],
+                "kill_reason": row[12],
+                "iteration_count": row[13],
+                "tokens_used": row[14],
+                "cost_usd": row[15],
+                "started_wall_ts": row[16],
+                "updated_at": row[17],
             }
 
-    def list_runs(self, limit: int = 25) -> list[dict[str, Any]]:
+    def list_runs(self, limit: int = 25, outcome_filter: Optional[str] = None) -> list[dict[str, Any]]:
         with contextlib.closing(self._connect()) as conn:
-            rows = conn.execute(
-                """
-                SELECT run_id, task, status, outcome, confidence, exit_code, kill_reason,
-                       iteration_count, tokens_used, cost_usd, started_wall_ts, updated_at
-                FROM runs ORDER BY updated_at DESC LIMIT ?
-                """,
-                (limit,),
-            ).fetchall()
+            if outcome_filter:
+                rows = conn.execute(
+                    """
+                    SELECT run_id, task, status, outcome, lifecycle_state, cancelled, confidence, exit_code, kill_reason,
+                           iteration_count, tokens_used, cost_usd, started_wall_ts, updated_at
+                    FROM runs WHERE outcome = ? ORDER BY updated_at DESC LIMIT ?
+                    """,
+                    (outcome_filter, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT run_id, task, status, outcome, lifecycle_state, cancelled, confidence, exit_code, kill_reason,
+                           iteration_count, tokens_used, cost_usd, started_wall_ts, updated_at
+                    FROM runs ORDER BY updated_at DESC LIMIT ?
+                    """,
+                    (limit,),
+                ).fetchall()
             return [
                 {
                     "run_id": r[0],
                     "task": r[1],
                     "status": r[2],
                     "outcome": r[3],
-                    "confidence": r[4],
-                    "exit_code": r[5],
-                    "kill_reason": r[6],
-                    "iteration_count": r[7],
-                    "tokens_used": r[8],
-                    "cost_usd": r[9],
-                    "started_wall_ts": r[10],
-                    "updated_at": r[11],
+                    "lifecycle_state": r[4],
+                    "cancelled": bool(r[5]),
+                    "confidence": r[6],
+                    "exit_code": r[7],
+                    "kill_reason": r[8],
+                    "iteration_count": r[9],
+                    "tokens_used": r[10],
+                    "cost_usd": r[11],
+                    "started_wall_ts": r[12],
+                    "updated_at": r[13],
                 }
                 for r in rows
             ]
 
     def active_count(self) -> int:
         with contextlib.closing(self._connect()) as conn:
-            row = conn.execute("SELECT COUNT(*) FROM runs WHERE outcome = 'running'").fetchone()
+            row = conn.execute("SELECT COUNT(*) FROM runs WHERE outcome = 'running' AND cancelled = 0").fetchone()
             return int(row[0]) if row else 0
 
     def append_log(self, run_id: str, event_type: str, content: str) -> None:

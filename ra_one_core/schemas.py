@@ -119,7 +119,10 @@ class HydraProviderStatus(BaseModel):
     healthy: bool
     model: str
     last_error: Optional[str] = None
+    last_failure_category: Optional[str] = None
     last_latency_ms: Optional[float] = None
+    daily_requests: int = 0
+    daily_cap: int = 0
     capabilities: dict[str, Any] = Field(default_factory=dict)
 
 

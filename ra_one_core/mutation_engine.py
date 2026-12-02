@@ -32,6 +32,8 @@ IMMUTABLE_KERNEL_FILES = {
     "ra_one_core/mutation_engine.py",
     "sandbox.py",
     "ra_one_core/sandbox.py",
+    "sandbox_runner.py",
+    "ra_one_core/sandbox_runner.py",
     "security.py",
     "ra_one_core/security.py",
     "hydra_router.py",
@@ -48,6 +50,18 @@ IMMUTABLE_KERNEL_FILES = {
     "ra_one_core/memory_store.py",
     "schemas.py",
     "ra_one_core/schemas.py",
+    "checkpoint_store.py",
+    "ra_one_core/checkpoint_store.py",
+    "tools_policy.py",
+    "ra_one_core/tools_policy.py",
+    "verifiers.py",
+    "ra_one_core/verifiers.py",
+    "hardware_watchdog.py",
+    "ra_one_core/hardware_watchdog.py",
+    "cli.py",
+    "ra_one_core/cli.py",
+    "raone.py",
+    "ra_one_core/raone.py",
     "dockerfile",
     "ra_one_core/dockerfile",
     "requirements.txt",
@@ -63,6 +77,7 @@ IMMUTABLE_KERNEL_FILES = {
 IMMUTABLE_BASENAMES = {
     "mutation_engine.py",
     "sandbox.py",
+    "sandbox_runner.py",
     "security.py",
     "hydra_router.py",
     "agent_graph.py",
@@ -71,6 +86,12 @@ IMMUTABLE_BASENAMES = {
     "web_engine.py",
     "memory_store.py",
     "schemas.py",
+    "checkpoint_store.py",
+    "tools_policy.py",
+    "verifiers.py",
+    "hardware_watchdog.py",
+    "cli.py",
+    "raone.py",
     "dockerfile",
     "requirements.txt",
     "docker-compose.yml",
@@ -94,12 +115,6 @@ TIER_B_CORE_FILES = {
     "ra_one_core/memory_store.py",
     "schemas.py",
     "ra_one_core/schemas.py",
-    "verifiers.py",
-    "ra_one_core/verifiers.py",
-    "tools_policy.py",
-    "ra_one_core/tools_policy.py",
-    "checkpoint_store.py",
-    "ra_one_core/checkpoint_store.py",
 }
 
 TIER_C_IMMUTABLE_FILES = {
@@ -115,11 +130,18 @@ TIER_C_IMMUTABLE_FILES = {
     "ra_one_core/sandbox_runner.py",
     "security.py",
     "ra_one_core/security.py",
+    "checkpoint_store.py",
+    "ra_one_core/checkpoint_store.py",
+    "tools_policy.py",
+    "ra_one_core/tools_policy.py",
+    "verifiers.py",
+    "ra_one_core/verifiers.py",
     "main.py",
     "ra_one_core/main.py",
     "cli.py",
     "ra_one_core/cli.py",
     "raone.py",
+    "ra_one_core/raone.py",
     "dockerfile",
     "ra_one_core/dockerfile",
     "requirements.txt",
@@ -131,6 +153,17 @@ TIER_C_IMMUTABLE_FILES = {
     ".env.local",
     ".gitignore",
 }
+
+IMMUTABLE_PACKAGE_PREFIXES = (
+    "runtime/",
+    "ra_one_core/runtime/",
+    "supervisor/",
+    "ra_one_core/supervisor/",
+    "providers/",
+    "ra_one_core/providers/",
+    "adapters/",
+    "ra_one_core/adapters/",
+)
 
 ALLOWED_MUTATION_PREFIXES = (
     "tools/learned/",
@@ -153,6 +186,13 @@ class LedgerCorruptError(RuntimeError):
 
 def _sha256_text(content: str) -> str:
     return hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+
+def _is_in_immutable_package(rel_lower: str) -> bool:
+    for prefix in IMMUTABLE_PACKAGE_PREFIXES:
+        if rel_lower.startswith(prefix) or rel_lower == prefix.rstrip("/"):
+            return True
+    return False
 
 
 def _is_within_allowed_prefixes(rel_lower: str) -> bool:
@@ -199,13 +239,23 @@ class MutationEngine:
         self._thread_lock = threading.Lock()
         if approval_secret is not None:
             self._approval_secret = approval_secret
+            self._ephemeral_secret = False
         else:
             env_secret = os.getenv("RA_ONE_APPROVAL_SECRET", "").strip()
-            self._approval_secret = (
-                hashlib.sha256(f"raone-approval-v2:{env_secret}".encode("utf-8")).digest()
-                if env_secret
-                else secrets.token_bytes(32)
-            )
+            if env_secret:
+                self._approval_secret = hashlib.sha256(f"raone-approval-v2:{env_secret}".encode("utf-8")).digest()
+                self._ephemeral_secret = False
+            else:
+                require_persistent = (
+                    self.is_live_mutations_enabled()
+                    or os.getenv("RA_ONE_REQUIRE_PERSISTENT_APPROVAL_SECRET", "false").strip().lower() == "true"
+                )
+                if require_persistent:
+                    raise RuntimeError(
+                        "FATAL: RA_ONE_APPROVAL_SECRET is required when ALLOW_LIVE_MUTATIONS=true or RA_ONE_REQUIRE_PERSISTENT_APPROVAL_SECRET=true."
+                    )
+                self._approval_secret = secrets.token_bytes(32)
+                self._ephemeral_secret = True
 
     @contextmanager
     def _ledger_lock(self) -> Iterator[None]:
@@ -272,6 +322,7 @@ class MutationEngine:
             if (
                 cand in IMMUTABLE_KERNEL_FILES
                 or base_name in IMMUTABLE_BASENAMES
+                or _is_in_immutable_package(cand)
                 or ".raone_snapshots" in cand.split("/")
                 or ".git" in cand.split("/")
                 or cand.startswith("server/")
@@ -298,7 +349,11 @@ class MutationEngine:
             return "C"
         lower = rel.lower()
         base = posixpath.basename(lower)
-        if lower in TIER_C_IMMUTABLE_FILES or base in {posixpath.basename(p) for p in TIER_C_IMMUTABLE_FILES}:
+        if (
+            lower in TIER_C_IMMUTABLE_FILES
+            or base in {posixpath.basename(p) for p in TIER_C_IMMUTABLE_FILES}
+            or _is_in_immutable_package(lower)
+        ):
             return "C"
         if lower in TIER_B_CORE_FILES or base in {posixpath.basename(p) for p in TIER_B_CORE_FILES}:
             return "B"
@@ -429,6 +484,7 @@ class MutationEngine:
             if (
                 cand in IMMUTABLE_KERNEL_FILES
                 or base_name in IMMUTABLE_BASENAMES
+                or _is_in_immutable_package(cand)
                 or base_name.startswith(".env")
                 or ".raone_snapshots" in parts
                 or ".git" in parts
@@ -841,6 +897,11 @@ class MutationEngine:
         expected_code_sha256: Optional[str] = None,
     ) -> dict[str, Any]:
         """Cryptographically bind Adversarial Critic approval to a staged mutation + code sha256."""
+        if self._ephemeral_secret and self.is_live_mutations_enabled():
+            return {
+                "ok": False,
+                "error": "RA_ONE_APPROVAL_SECRET is required for critic approval signing when ALLOW_LIVE_MUTATIONS=true.",
+            }
         with self._ledger_lock():
             ledger = self._read_ledger_unlocked()
             rec = next((r for r in ledger if r.get("mutation_id") == mutation_id), None)
@@ -872,6 +933,11 @@ class MutationEngine:
         expected_code_sha256: Optional[str] = None,
     ) -> dict[str, Any]:
         """Step 5: Verify critic approval + hash binding, take fresh apply-time snapshot, atomic swap + reload."""
+        if self._ephemeral_secret and self.is_live_mutations_enabled():
+            return {
+                "ok": False,
+                "error": "RA_ONE_APPROVAL_SECRET is required before applying live mutations.",
+            }
         if not critic_approved:
             return {"ok": False, "error": "Critic approval required before applying mutation."}
 

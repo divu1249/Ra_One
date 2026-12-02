@@ -13,6 +13,10 @@ from typing import Any, Callable, Optional
 from hardware_watchdog import ActuatorController, HardwareWatchdog, cut_actuators
 
 
+class SupervisorSecurityError(RuntimeError):
+    """Raised when strict supervisor security requirements are not satisfied."""
+
+
 def _atomic_write_json(path: str, data: dict[str, Any]) -> None:
     parent = os.path.dirname(os.path.abspath(path))
     os.makedirs(parent, exist_ok=True)
@@ -34,6 +38,7 @@ class SupervisorConfig:
     max_wall_seconds: float = 0.0  # 0 = disabled
     max_health_failures: int = 3
     supervisor_secret: Optional[bytes] = None
+    require_secret: Optional[bool] = None
 
     def resolved_sentinel_path(self) -> str:
         if self.kill_sentinel_path:
@@ -55,8 +60,11 @@ class SupervisorConfig:
     def status_path(self) -> str:
         return os.path.join(self.state_dir, "supervisor_status.json")
 
+    def events_log_path(self) -> str:
+        return os.path.join(self.state_dir, "supervisor_events.jsonl")
 
-def resolve_supervisor_secret(explicit: Optional[bytes] = None) -> bytes:
+
+def resolve_supervisor_secret(explicit: Optional[bytes] = None, require_configured: Optional[bool] = None) -> bytes:
     if explicit is not None:
         return explicit
     raw = os.getenv("RA_ONE_SUPERVISOR_SECRET", "").strip()
@@ -65,11 +73,24 @@ def resolve_supervisor_secret(explicit: Optional[bytes] = None) -> bytes:
     fallback = os.getenv("RA_ONE_APPROVAL_SECRET", "").strip()
     if fallback:
         return hashlib.sha256(f"raone-sup-fallback:{fallback}".encode("utf-8")).digest()
+
+    must_require = (
+        require_configured
+        if require_configured is not None
+        else os.getenv("RA_ONE_SUPERVISOR_REQUIRED", "false").strip().lower() == "true"
+    )
+    if must_require:
+        raise SupervisorSecurityError(
+            "RA_ONE_SUPERVISOR_REQUIRED=true requires RA_ONE_SUPERVISOR_SECRET or RA_ONE_APPROVAL_SECRET to be set."
+        )
     return hashlib.sha256(b"raone-local-supervisor-dev").digest()
 
 
-def sign_supervisor_command(command: str, reason: str, ts: float, secret: bytes) -> str:
-    msg = f"{command}:{reason}:{ts:.3f}".encode("utf-8")
+def sign_supervisor_command(command: str, reason: str, ts: float, secret: bytes, nonce: str = "") -> str:
+    if nonce:
+        msg = f"{command}:{reason}:{ts:.3f}:{nonce}".encode("utf-8")
+    else:
+        msg = f"{command}:{reason}:{ts:.3f}".encode("utf-8")
     return hmac.new(secret, msg, hashlib.sha256).hexdigest()
 
 
@@ -80,9 +101,10 @@ def write_signed_kill_command(
 ) -> str:
     sec = resolve_supervisor_secret(secret)
     ts = time.time()
+    nonce = secrets.token_hex(8)
     cmd_path = os.path.join(state_dir, "kill.cmd.json")
-    sig = sign_supervisor_command("KILL", reason, ts, sec)
-    _atomic_write_json(cmd_path, {"command": "KILL", "reason": reason, "ts": ts, "sig": sig})
+    sig = sign_supervisor_command("KILL", reason, ts, sec, nonce=nonce)
+    _atomic_write_json(cmd_path, {"command": "KILL", "reason": reason, "ts": ts, "nonce": nonce, "sig": sig})
     return cmd_path
 
 
@@ -93,9 +115,10 @@ def write_signed_reset_command(
 ) -> str:
     sec = resolve_supervisor_secret(secret)
     ts = time.time()
+    nonce = secrets.token_hex(8)
     cmd_path = os.path.join(state_dir, "reset.cmd.json")
-    sig = sign_supervisor_command("RESET", reason, ts, sec)
-    _atomic_write_json(cmd_path, {"command": "RESET", "reason": reason, "ts": ts, "sig": sig})
+    sig = sign_supervisor_command("RESET", reason, ts, sec, nonce=nonce)
+    _atomic_write_json(cmd_path, {"command": "RESET", "reason": reason, "ts": ts, "nonce": nonce, "sig": sig})
     return cmd_path
 
 
@@ -105,13 +128,14 @@ def verify_signed_command(payload: dict[str, Any], expected_command: str, secret
     cmd = str(payload.get("command", ""))
     reason = str(payload.get("reason", ""))
     sig = str(payload.get("sig", ""))
+    nonce = str(payload.get("nonce", "") or "")
     try:
         ts = float(payload.get("ts", 0.0))
     except (TypeError, ValueError):
         return False
     if cmd != expected_command or not sig:
         return False
-    expected = sign_supervisor_command(cmd, reason, ts, secret)
+    expected = sign_supervisor_command(cmd, reason, ts, secret, nonce=nonce)
     return hmac.compare_digest(sig, expected)
 
 
@@ -245,11 +269,38 @@ class Supervisor:
     ) -> None:
         self.config = config or SupervisorConfig()
         os.makedirs(self.config.state_dir, exist_ok=True)
-        self._secret = resolve_supervisor_secret(self.config.supervisor_secret)
+        self._secret = resolve_supervisor_secret(
+            self.config.supervisor_secret,
+            require_configured=self.config.require_secret,
+        )
         self.release_manager = release_manager
         self.actuators = actuator_controller
         self.watchdog = watchdog
         self.health_failures = 0
+
+    def append_event(self, event_type: str, details: dict[str, Any]) -> None:
+        os.makedirs(self.config.state_dir, exist_ok=True)
+        rec = {"ts": time.time(), "event": event_type, **details}
+        with open(self.config.events_log_path(), "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec) + "\n")
+
+    def read_events(self, limit: int = 100) -> list[dict[str, Any]]:
+        path = self.config.events_log_path()
+        if not os.path.exists(path):
+            return []
+        out: list[dict[str, Any]] = []
+        with open(path, "r", encoding="utf-8") as f:
+            for line in f:
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    item = json.loads(s)
+                    if isinstance(item, dict):
+                        out.append(item)
+                except json.JSONDecodeError:
+                    continue
+        return out[-max(1, limit):]
 
     def read_heartbeat(self) -> Optional[dict[str, Any]]:
         hb_path = self.config.heartbeat_path()
@@ -261,6 +312,20 @@ class Supervisor:
             return data if isinstance(data, dict) else None
         except Exception:
             return None
+
+    def consume_kill_command(self) -> bool:
+        path = self.config.kill_cmd_path()
+        if os.path.exists(path):
+            os.remove(path)
+            return True
+        return False
+
+    def consume_reset_command(self) -> bool:
+        path = self.config.reset_cmd_path()
+        if os.path.exists(path):
+            os.remove(path)
+            return True
+        return False
 
     def check_triggers(self, started_at: float, health_check_fn: Optional[Callable[[], bool]] = None) -> Optional[str]:
         now = time.time()
@@ -363,6 +428,7 @@ class Supervisor:
             "ts": time.time(),
         }
         self._record_status(result)
+        self.append_event("child_killed", {"pid": proc.pid, "reason": reason, "killed_process_group": killed_pg})
         return result
 
     def supervise_command(
@@ -387,6 +453,7 @@ class Supervisor:
         write_heartbeat(state_dir=self.config.state_dir, run_id="supervisor_boot", pid=os.getpid())
         proc = subprocess.Popen(cmd, **popen_kwargs)
         self._record_status({"running": True, "pid": proc.pid, "started_at": started_at})
+        self.append_event("child_started", {"pid": proc.pid, "cmd": cmd[:4]})
 
         while True:
             rc = proc.poll()
@@ -399,6 +466,7 @@ class Supervisor:
                     "ts": time.time(),
                 }
                 self._record_status(res)
+                self.append_event("child_exited", {"pid": proc.pid, "exit_code": rc})
                 return res
 
             trigger = self.check_triggers(started_at, health_check_fn=health_check_fn)

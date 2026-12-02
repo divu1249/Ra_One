@@ -8,6 +8,7 @@ import time
 from typing import Any, Optional
 
 from mutation_engine import MutationEngine
+from sandbox import run_python_sandbox
 
 
 TOOL_NAME_PATTERN = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]{1,48}$")
@@ -168,15 +169,28 @@ class KnowledgeStore:
         rule_id: int,
         verifier_passed: bool = False,
         test_hash: str = "",
+        verify_code: Optional[str] = None,
+        sandbox_timeout: int = 10,
     ) -> dict[str, Any]:
         """Promote a quarantined knowledge rule ONLY after code using it passes an executable test."""
+        computed_hash = ""
+        if verify_code is not None and verify_code.strip():
+            sb_res = run_python_sandbox(verify_code, timeout_seconds=max(1, int(sandbox_timeout)))
+            if not sb_res.success:
+                detail = (sb_res.traceback_text or sb_res.stderr or "verification failed").strip()[:300]
+                return {"ok": False, "error": f"Sandbox verification failed (exit {sb_res.exit_code}): {detail}"}
+            verifier_passed = True
+            computed_hash = hashlib.sha256(verify_code.encode("utf-8")).hexdigest()[:16]
+
         if not verifier_passed:
             return {"ok": False, "error": "Cannot promote quarantined knowledge without passing test verification."}
         self._ensure_loaded()
         for rule in self._data["rules"]:
             if int(rule.get("id", 0)) == int(rule_id):
                 rule["status"] = "promoted"
-                rule["verified_test_hash"] = test_hash or hashlib.sha256(str(rule_id).encode("utf-8")).hexdigest()[:16]
+                rule["verified_test_hash"] = (
+                    test_hash or computed_hash or hashlib.sha256(str(rule_id).encode("utf-8")).hexdigest()[:16]
+                )
                 rule["promoted_at"] = time.time()
                 self._persist()
                 return {"ok": True, "rule": rule}
@@ -318,11 +332,13 @@ class LearningEngine:
         if not os.path.exists(init_path):
             self.mutation_engine._atomic_write_text(init_path, "# Synthesized learned tools package\n")
 
+        file_sha256 = hashlib.sha256(code.encode("utf-8")).hexdigest()
         registry = self._load_registry()
         entry = {
             "name": clean_name,
             "description": description.strip()[:300] or f"Learned Python utility {clean_name}",
             "file_path": rel_path,
+            "file_sha256": file_sha256,
             "created_at": time.time(),
         }
         registry = [r for r in registry if r.get("name") != clean_name]
@@ -333,8 +349,53 @@ class LearningEngine:
             task_domain="tool_synthesis",
             error_signature="learned_tool",
             winning_strategy=f"Promoted reusable tool '{clean_name}' at {rel_path}: {entry['description']}",
+            verified_test_hash=file_sha256[:16],
         )
         return {"ok": True, "staged_only": False, "tool": entry, "mutation_id": mut_id}
+
+    def verify_learned_tools_integrity(self) -> dict[str, Any]:
+        """Verify every registered learned tool exists on disk and matches its recorded SHA-256."""
+        registry = self._load_registry()
+        valid: list[dict[str, Any]] = []
+        invalid: list[dict[str, Any]] = []
+        for entry in registry:
+            if not isinstance(entry, dict) or not entry.get("name"):
+                invalid.append({"name": "<unknown>", "reason": "Malformed registry entry"})
+                continue
+            name = str(entry["name"]).strip()
+            rel_path = str(entry.get("file_path") or f"{self.tools_dir.rstrip('/')}/{name}.py")
+            candidate_abs = os.path.realpath(os.path.join(self.mutation_engine.base_dir, rel_path))
+            base_real = os.path.realpath(self.mutation_engine.base_dir)
+            try:
+                common = os.path.commonpath([base_real, candidate_abs])
+            except ValueError:
+                common = ""
+            if common != base_real or not os.path.isfile(candidate_abs):
+                fallback_abs = os.path.join(self.abs_tools_dir, f"{name}.py")
+                if os.path.isfile(fallback_abs):
+                    candidate_abs = fallback_abs
+                else:
+                    invalid.append({"name": name, "reason": f"Missing file '{rel_path}'"})
+                    continue
+
+            expected_sha = str(entry.get("file_sha256") or "").strip()
+            try:
+                with open(candidate_abs, "r", encoding="utf-8") as handle:
+                    actual_sha = hashlib.sha256(handle.read().encode("utf-8")).hexdigest()
+            except OSError as exc:
+                invalid.append({"name": name, "reason": f"Unreadable file: {exc}"})
+                continue
+
+            if expected_sha and actual_sha != expected_sha:
+                invalid.append({
+                    "name": name,
+                    "reason": f"SHA-256 mismatch (expected {expected_sha[:12]}..., got {actual_sha[:12]}...)",
+                })
+                continue
+
+            valid.append({"name": name, "file_path": rel_path, "file_sha256": actual_sha})
+
+        return {"ok": len(invalid) == 0, "valid": valid, "invalid": invalid}
 
     async def promote_tool_async(
         self,

@@ -7,7 +7,9 @@ import sys
 import time
 from typing import Any, Optional
 
-from checkpoint_store import CheckpointStore, resolve_exit_code
+from checkpoint_store import CheckpointStore, OUTCOME_EXIT_CODES, resolve_exit_code
+from sandbox import get_sandbox_diagnostics
+from security import validate_startup_config
 from supervisor import (
     ReleaseManager,
     Supervisor,
@@ -16,6 +18,8 @@ from supervisor import (
     write_signed_kill_command,
     write_signed_reset_command,
 )
+
+RA_ONE_VERSION = "2.0.0"
 
 
 def parse_budget_usd(raw: Optional[str]) -> float:
@@ -74,7 +78,7 @@ async def execute_task_once(
     memory: Optional[Any] = None,
 ) -> dict[str, Any]:
     from agent_graph import build_agent_graph
-    from hydra_router import HydraRouter
+    from hydra_router import HydraRouter, RequestLevelError
     from learning_engine import LearningEngine
     from memory_store import EpisodicMemoryStore
     from mutation_engine import MutationEngine
@@ -156,6 +160,8 @@ async def execute_task_once(
             "escalation_stage": 0,
             "verifier_details": [],
             "halt_reason": "",
+            "lifecycle_state": "CREATED",
+            "lifecycle_history": [],
         }
         ckpt.create_run(
             run_id=run_id,
@@ -187,6 +193,9 @@ async def execute_task_once(
     def _kill_check() -> Optional[str]:
         return sup.check_triggers(started_wall)
 
+    def _cancel_check() -> bool:
+        return ckpt.is_cancelled(run_id)
+
     compiled = build_agent_graph(
         router=rtr,
         memory=mem,
@@ -202,27 +211,42 @@ async def execute_task_once(
         loop_deadline_override=wall_seconds,
         heartbeat_fn=_hb,
         kill_check_fn=_kill_check,
+        cancel_check_fn=_cancel_check,
     )
 
     try:
         final_state = await compiled.ainvoke(initial_state)
         final_status = str(final_state.get("status", ""))
-        if final_status in ("verified", "approved"):
+        lifecycle = str(final_state.get("lifecycle_state") or "")
+        if final_status == "cancelled" or lifecycle == "CANCELLED":
+            outcome = "cancelled"
+            lifecycle = "CANCELLED"
+        elif final_status in ("verified", "approved"):
             outcome = "done"
+            lifecycle = "COMPLETED"
         elif final_status in ("budget_halted", "killed") or final_state.get("outcome") == "killed":
             outcome = "killed"
-        elif final_state.get("outcome") in ("done", "blocked", "killed") and final_status not in ("halted", "rejected"):
+            lifecycle = "KILLED"
+        elif final_state.get("outcome") in ("done", "blocked", "killed", "cancelled", "failed") and final_status not in ("halted", "rejected"):
             outcome = str(final_state.get("outcome"))
         else:
             outcome = "blocked"
+            lifecycle = lifecycle or "BLOCKED"
         kill_reason = str(final_state.get("halt_reason", ""))
         confidence = str(final_state.get("confidence", "high"))
+    except RequestLevelError as exc:
+        final_state = dict(initial_state)
+        outcome = "blocked"
+        lifecycle = "BLOCKED"
+        confidence = "low"
+        kill_reason = f"RequestLevelError: {exc}"
     except Exception as exc:
         err_text = str(exc)
         if "HYDRA_EXHAUSTED" in err_text:
             rtr.queue.enqueue(task, err_text)
         final_state = dict(initial_state)
-        outcome = "blocked"
+        outcome = "failed"
+        lifecycle = "FAILED"
         confidence = "low"
         kill_reason = err_text
 
@@ -232,10 +256,12 @@ async def execute_task_once(
         confidence=confidence,
         kill_reason=kill_reason,
         state=dict(final_state),
+        lifecycle_state=lifecycle,
     )
     summary = {
         "run_id": run_id,
         "outcome": outcome,
+        "lifecycle_state": lifecycle,
         "confidence": confidence,
         "exit_code": exit_code,
         "iterations": int(final_state.get("iteration_count", 0)),
@@ -335,7 +361,95 @@ def build_parser() -> argparse.ArgumentParser:
     reset_p.add_argument("--supervisor-dir", default="data/supervisor")
     reset_p.add_argument("--releases-root", default=".raone_releases")
 
+    init_p = sub.add_parser("init", help="Initialize workspace directories and SQLite stores")
+    init_p.add_argument("--workdir", default=".")
+    init_p.add_argument("--db-path", default="data/ra_one_checkpoints.db")
+    init_p.add_argument("--supervisor-dir", default="data/supervisor")
+    init_p.add_argument("--memory-db", default="data/ra_one_episodic_memory.db")
+    init_p.add_argument("--json", action="store_true", dest="jsonl")
+
+    prov_p = sub.add_parser("providers", help="Show configured LLM providers, health, and metrics")
+    prov_p.add_argument("--json", action="store_true", dest="jsonl")
+
+    mem_p = sub.add_parser("memory", help="Inspect or query episodic memory and knowledge store")
+    mem_p.add_argument("--query", default="")
+    mem_p.add_argument("--limit", type=int, default=20)
+    mem_p.add_argument("--memory-db", default="data/ra_one_episodic_memory.db")
+    mem_p.add_argument("--knowledge-path", default="data/knowledge_store.json")
+    mem_p.add_argument("--json", action="store_true", dest="jsonl")
+
+    tasks_p = sub.add_parser("tasks", help="List tracked autonomous runs and lifecycle states")
+    tasks_p.add_argument("--outcome", default="")
+    tasks_p.add_argument("--limit", type=int, default=25)
+    tasks_p.add_argument("--db-path", default="data/ra_one_checkpoints.db")
+    tasks_p.add_argument("--json", action="store_true", dest="jsonl")
+
+    stop_p = sub.add_parser("stop", help="Request graceful cancellation of an active run_id (exit code 5)")
+    stop_p.add_argument("run_id", help="Run ID to cancel")
+    stop_p.add_argument("--reason", default="cli_stop")
+    stop_p.add_argument("--db-path", default="data/ra_one_checkpoints.db")
+    stop_p.add_argument("--json", action="store_true", dest="jsonl")
+
+    doc_p = sub.add_parser("doctor", help="Run configuration, security, sandbox, and provider readiness checks")
+    doc_p.add_argument("--db-path", default="data/ra_one_checkpoints.db")
+    doc_p.add_argument("--supervisor-dir", default="data/supervisor")
+    doc_p.add_argument("--strict", action="store_true", help="Exit 6 if any config warning or zero providers")
+    doc_p.add_argument("--json", action="store_true", dest="jsonl")
+
+    ver_p = sub.add_parser("version", help="Show Ra.One CLI version")
+    ver_p.add_argument("--json", action="store_true", dest="jsonl")
+
     return parser
+
+
+def _print_output(payload: dict[str, Any], jsonl: bool) -> None:
+    print(json.dumps(payload, indent=None if jsonl else 2), flush=True)
+
+
+def run_doctor(db_path: str = "data/ra_one_checkpoints.db", supervisor_dir: str = "data/supervisor") -> dict[str, Any]:
+    from hydra_router import HydraRouter
+
+    warnings = validate_startup_config()
+    sandbox_diag = get_sandbox_diagnostics()
+    router = HydraRouter()
+    provider_statuses = [p.model_dump() for p in router.get_provider_statuses()]
+    configured_providers = [p["name"] for p in provider_statuses if p.get("configured")]
+
+    db_ok = True
+    db_err = ""
+    try:
+        ckpt = CheckpointStore(db_path=db_path)
+        _ = ckpt.active_count()
+    except Exception as exc:
+        db_ok = False
+        db_err = str(exc)
+
+    sup = Supervisor(config=SupervisorConfig(state_dir=supervisor_dir))
+    sup_status = sup.read_status()
+    sup_secret_configured = bool(
+        os.getenv("RA_ONE_SUPERVISOR_SECRET", "").strip() or os.getenv("RA_ONE_APPROVAL_SECRET", "").strip()
+    )
+
+    if not configured_providers:
+        warnings.append("No Tier 0/1 LLM providers are configured.")
+
+    healthy = db_ok and not warnings and bool(configured_providers)
+    return {
+        "healthy": healthy,
+        "version": RA_ONE_VERSION,
+        "warnings": warnings,
+        "sandbox": sandbox_diag,
+        "database": {"ok": db_ok, "db_path": db_path, "error": db_err},
+        "supervisor": {
+            "state_dir": supervisor_dir,
+            "persistent_secret_configured": sup_secret_configured,
+            "sentinel_present": bool(sup_status.get("sentinel_present")),
+        },
+        "providers": {
+            "configured": configured_providers,
+            "count": len(configured_providers),
+        },
+    }
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -390,7 +504,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             "run": ckpt.load_checkpoint(args.run_id) if args.run_id else None,
             "recent_runs": ckpt.list_runs(limit=10),
         }
-        print(json.dumps(payload, indent=None if args.jsonl else 2), flush=True)
+        _print_output(payload, bool(args.jsonl))
         return 0
 
     if args.command == "logs":
@@ -413,6 +527,81 @@ def main(argv: Optional[list[str]] = None) -> int:
         rel_mgr = ReleaseManager(releases_root=args.releases_root)
         rollback_res = rel_mgr.rollback_to_last_known_good(quarantine_tainted=True) if rel_mgr.last_known_good_release() else None
         print(json.dumps({"ok": True, "command": "RESET", "path": cmd_path, "release_rollback": rollback_res}), flush=True)
+        return 0
+
+    if args.command == "init":
+        from learning_engine import KnowledgeStore
+        from memory_store import EpisodicMemoryStore
+
+        dirs = [
+            args.supervisor_dir,
+            os.path.join(args.workdir, "tools", "learned"),
+            os.path.join(args.workdir, "strategies"),
+            os.path.join(args.workdir, "prompts"),
+            os.path.join(args.workdir, ".raone_snapshots"),
+            os.path.join(args.workdir, ".raone_releases"),
+        ]
+        for d in dirs:
+            os.makedirs(d, exist_ok=True)
+        CheckpointStore(db_path=args.db_path)
+        EpisodicMemoryStore(sqlite_path=args.memory_db)
+        KnowledgeStore(store_path=os.path.join(os.path.dirname(os.path.abspath(args.db_path)), "knowledge_store.json"))
+        Supervisor(config=SupervisorConfig(state_dir=args.supervisor_dir))
+        _print_output({"ok": True, "directories": dirs, "db_path": args.db_path, "memory_db": args.memory_db}, bool(args.jsonl))
+        return 0
+
+    if args.command == "providers":
+        from hydra_router import HydraRouter
+
+        router = HydraRouter()
+        payload = {
+            "active_tier": router.current_tier(),
+            "active_provider": router.active_provider,
+            "providers": [p.model_dump() for p in router.get_provider_statuses()],
+            "metrics": router.get_metrics_summary(),
+        }
+        _print_output(payload, bool(args.jsonl))
+        return 0
+
+    if args.command == "memory":
+        from learning_engine import KnowledgeStore
+        from memory_store import EpisodicMemoryStore
+
+        mem = EpisodicMemoryStore(sqlite_path=args.memory_db)
+        ks = KnowledgeStore(store_path=args.knowledge_path)
+        if args.query:
+            episodes = mem.recall(args.query, top_k=max(1, args.limit))
+            rules = ks.recall_rules(args.query, top_k=max(1, args.limit), include_quarantined=False)
+        else:
+            episodes = mem.list_episodes(limit=max(1, args.limit))
+            rules = ks.list_all()
+        _print_output({"status": mem.status(), "episodes": episodes, "knowledge": rules}, bool(args.jsonl))
+        return 0
+
+    if args.command == "tasks":
+        ckpt = CheckpointStore(db_path=args.db_path)
+        runs = ckpt.list_runs(limit=max(1, args.limit), outcome_filter=args.outcome or None)
+        _print_output({"count": len(runs), "runs": runs}, bool(args.jsonl))
+        return 0
+
+    if args.command == "stop":
+        ckpt = CheckpointStore(db_path=args.db_path)
+        found = ckpt.request_cancel(args.run_id, reason=args.reason)
+        _print_output({"ok": found, "run_id": args.run_id, "cancelled": found}, bool(args.jsonl))
+        return 0 if found else 1
+
+    if args.command == "doctor":
+        report = run_doctor(db_path=args.db_path, supervisor_dir=args.supervisor_dir)
+        _print_output(report, bool(args.jsonl))
+        if args.strict and not report["healthy"]:
+            return OUTCOME_EXIT_CODES["config_error"]
+        return 0
+
+    if args.command == "version":
+        _print_output(
+            {"name": "raone", "version": RA_ONE_VERSION, "python": sys.version.split()[0]},
+            bool(args.jsonl),
+        )
         return 0
 
     return 1

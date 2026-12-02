@@ -7,15 +7,16 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, Optional
 from urllib.parse import urlparse
 
+from adapters import (
+    AdapterRegistry,
+    GPIOAdapter,
+    SafeHTTPAdapter,
+    SerialUARTAdapter,
+    WorkdirFilesystemAdapter,
+)
 from hardware_watchdog import ActuatorController
-from mutation_engine import IMMUTABLE_BASENAMES, IMMUTABLE_KERNEL_FILES
+from mutation_engine import IMMUTABLE_BASENAMES, IMMUTABLE_KERNEL_FILES, _is_in_immutable_package
 from schemas import ErrorClass
-from web_engine import build_pinned_request_target, validate_public_url_async
-
-try:
-    import httpx  # type: ignore
-except ImportError:
-    httpx = None  # type: ignore
 
 
 @dataclass(frozen=True)
@@ -233,6 +234,7 @@ def _is_safe_workdir_path(workdir: str, rel_path: str, write_mode: bool = False)
     if (
         resolved_rel in IMMUTABLE_KERNEL_FILES
         or base_name in IMMUTABLE_BASENAMES
+        or _is_in_immutable_package(resolved_rel)
         or base_name.startswith(".env")
         or ".git" in resolved_rel.split("/")
         or ".raone_snapshots" in resolved_rel.split("/")
@@ -365,71 +367,62 @@ class PolicyEngine:
 
 
 class DeclaredToolExecutor:
-    """Executes policy-approved typed declared tools deterministically."""
+    """Executes policy-approved typed declared tools deterministically via Stage 6 adapters."""
 
-    def __init__(self, actuator_controller: Optional[ActuatorController] = None) -> None:
+    def __init__(
+        self,
+        actuator_controller: Optional[ActuatorController] = None,
+        adapter_registry: Optional[AdapterRegistry] = None,
+    ) -> None:
         self.actuators = actuator_controller or ActuatorController()
+        self.adapters = adapter_registry or AdapterRegistry()
+        if self.adapters.get("gpio") is None:
+            self.adapters.register(GPIOAdapter(controller=self.actuators))
+        if self.adapters.get("serial") is None:
+            self.adapters.register(SerialUARTAdapter(controller=self.actuators))
+        if self.adapters.get("http") is None:
+            self.adapters.register(SafeHTTPAdapter())
+
+    def emergency_stop_all(self) -> dict[str, Any]:
+        return self.adapters.emergency_stop_all()
 
     async def execute(self, action: str, args: dict[str, Any], context: PolicyContext) -> tuple[bool, str, str]:
         if action == "fs_read":
             target = str(args.get("target_file") or args.get("path") or "").strip()
-            ok, abs_path, err = _is_safe_workdir_path(context.workdir, target, write_mode=False)
-            if not ok:
-                return False, "", err
-            if not os.path.isfile(abs_path):
-                return False, "", f"FileNotFoundError: {target}"
-
-            def _read() -> tuple[bool, str]:
-                with open(abs_path, "rb") as f:
-                    raw = f.read(65536)
-                if b"\x00" in raw:
-                    return False, f"BinaryFileError: {target} is binary."
-                return True, raw.decode("utf-8", errors="replace")
-
-            r_ok, text = await asyncio.to_thread(_read)
-            return r_ok, (text if r_ok else ""), ("" if r_ok else text)
+            fs_adapter = WorkdirFilesystemAdapter(workdir=context.workdir)
+            return await fs_adapter.read_text_async(target)
 
         if action == "fs_write_workdir":
             target = str(args.get("target_file") or args.get("path") or "").strip()
             content = str(args.get("content") if args.get("content") is not None else args.get("code") or "")
-            ok, abs_path, err = _is_safe_workdir_path(context.workdir, target, write_mode=True)
-            if not ok:
-                return False, "", err
-
-            def _write() -> None:
-                os.makedirs(os.path.dirname(abs_path), exist_ok=True)
-                with open(abs_path, "w", encoding="utf-8") as f:
-                    f.write(content)
-
-            await asyncio.to_thread(_write)
-            return True, f"Wrote {len(content)} bytes to {target}", ""
+            fs_adapter = WorkdirFilesystemAdapter(workdir=context.workdir)
+            return await fs_adapter.write_text_async(target, content)
 
         if action == "http_get":
             url = str(args.get("url") or "").strip()
-            allowed, reason, pinned_ips = await validate_public_url_async(url, resolve_dns=True)
-            if not allowed or not pinned_ips:
-                return False, "", reason or "SSRF guard blocked URL"
-            if httpx is None:
-                return False, "", "httpx package unavailable"
-            pinned_url, pin_headers, extensions = build_pinned_request_target(url, pinned_ips[0])
-            async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
-                req = client.build_request("GET", pinned_url, headers=pin_headers, extensions=extensions)
-                resp = await client.send(req)
-            body = resp.text[:8192]
-            if resp.status_code >= 400:
-                return False, body, f"HTTP {resp.status_code}"
-            return True, json.dumps({"status": resp.status_code, "body": body}), ""
+            http_adapter = self.adapters.get("http")
+            if not isinstance(http_adapter, SafeHTTPAdapter):
+                http_adapter = SafeHTTPAdapter()
+            return await http_adapter.get(url, allowed_domains=context.allowed_domains)
 
         if action == "gpio_write":
             pin = int(args["pin"])
             value = int(bool(args.get("value", 0)))
-            res = self.actuators.write_gpio(pin, value)
+            gpio_adapter = self.adapters.get("gpio")
+            if isinstance(gpio_adapter, GPIOAdapter):
+                res = gpio_adapter.write_pin(pin, value)
+            else:
+                res = self.actuators.write_gpio(pin, value)
             return bool(res.get("ok")), json.dumps(res), str(res.get("error", ""))
 
         if action == "serial_send":
             port = str(args["port"])
             payload = str(args.get("payload") or "")
-            res = self.actuators.send_serial(port, payload)
+            serial_adapter = self.adapters.get("serial")
+            if isinstance(serial_adapter, SerialUARTAdapter):
+                res = serial_adapter.send(port, payload)
+            else:
+                res = self.actuators.send_serial(port, payload)
             return bool(res.get("ok")), json.dumps(res), str(res.get("error", ""))
 
         return False, "", f"No executor registered for declared tool '{action}'."

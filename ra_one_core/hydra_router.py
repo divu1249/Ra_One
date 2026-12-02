@@ -16,6 +16,13 @@ from urllib.parse import urlparse
 
 import httpx
 
+from providers.adapters import (
+    FreeLLMAPIAdapter,
+    GeminiAdapter,
+    OpenAICompatAdapter,
+    ProviderAdapter,
+    ProviderMetricsCollector,
+)
 from schemas import HydraProviderStatus
 
 
@@ -82,6 +89,7 @@ class ProviderState:
     disabled_reason: Optional[str] = None
     disabled_at: Optional[float] = None
     last_error: Optional[str] = None
+    last_failure_category: Optional[str] = None
     last_latency_ms: Optional[float] = None
     daily_requests: int = 0
     daily_date: str = ""
@@ -277,9 +285,10 @@ class HydraRouter:
         self,
         relay: Optional[LowBandwidthRelayTransport] = None,
         clock_fn: Optional[Callable[[], float]] = None,
+        queue: Optional[OfflineTaskQueue] = None,
     ) -> None:
         self.relay = relay or DefaultNullRelay()
-        self.queue = OfflineTaskQueue()
+        self.queue = queue or OfflineTaskQueue()
         self._now_fn = clock_fn or time.monotonic
         self.timeout_seconds = float(os.getenv("HYDRA_PROVIDER_TIMEOUT_SECONDS", "25"))
         self.global_deadline_seconds = float(os.getenv("HYDRA_DEADLINE_SECONDS", "45"))
@@ -289,6 +298,7 @@ class HydraRouter:
         self.auth_reprobe_seconds = float(os.getenv("HYDRA_AUTH_REPROBE_SECONDS", "300"))
         self.max_cooldown_wait_seconds = float(os.getenv("HYDRA_MAX_COOLDOWN_WAIT_SECONDS", "15"))
         self.provider_max_concurrency = max(1, int(os.getenv("HYDRA_PROVIDER_MAX_CONCURRENCY", "4")))
+        self.semaphore_wait_seconds = max(0.1, float(os.getenv("HYDRA_SEMAPHORE_WAIT_SECONDS", "5.0")))
         self.provider_daily_cap = max(0, int(os.getenv("HYDRA_DAILY_CAP", "0")))  # 0 = unlimited tracking only
 
         gemini_model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
@@ -305,7 +315,7 @@ class HydraRouter:
                 env_key="GEMINI_API_KEY",
                 endpoint="https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
                 kind="gemini",
-                fallback_env_keys=("GOOGLE_API_KEY", "API_KEY"),
+                fallback_env_keys=("GOOGLE_API_KEY",),
                 capabilities=ProviderCapabilities(
                     supports_json_mode=True,
                     max_output_tokens=16384,
@@ -392,6 +402,12 @@ class HydraRouter:
         ]
 
         self.states: dict[str, ProviderState] = {cfg.name: ProviderState() for cfg in self.provider_configs}
+        self.metrics = ProviderMetricsCollector([cfg.name for cfg in self.provider_configs])
+        self.adapters: dict[str, ProviderAdapter] = {
+            "gemini": GeminiAdapter(lambda *a, **kw: self._call_gemini(*a, **kw)),
+            "freellmapi": FreeLLMAPIAdapter(lambda *a, **kw: self._call_freellmapi(*a, **kw)),
+            "openai_compat": OpenAICompatAdapter(lambda *a, **kw: self._call_openai_compat(*a, **kw)),
+        }
         self._semaphores: dict[str, asyncio.Semaphore] = {
             cfg.name: asyncio.Semaphore(self.provider_max_concurrency) for cfg in self.provider_configs
         }
@@ -411,11 +427,24 @@ class HydraRouter:
             return api_key if (base_url and api_key) else ""
         if cfg.name == "local_slm":
             return os.getenv("LOCAL_LLM_URL", "").strip() or cfg.endpoint
-        for key_name in (cfg.env_key, *cfg.fallback_env_keys):
+        keys_to_check = [cfg.env_key, *cfg.fallback_env_keys]
+        if cfg.name == "gemini" and os.getenv("RA_ONE_ALLOW_GENERIC_API_KEY", "false").strip().lower() == "true":
+            keys_to_check.append("API_KEY")
+        for key_name in keys_to_check:
             val = os.getenv(key_name, "").strip()
             if val:
                 return val
         return ""
+
+    def get_provider_daily_cap(self, provider_name: str) -> int:
+        env_name = f"HYDRA_DAILY_CAP_{provider_name.strip().upper()}"
+        raw = os.getenv(env_name, "").strip()
+        if raw:
+            try:
+                return max(0, int(raw))
+            except ValueError:
+                pass
+        return max(0, int(os.getenv("HYDRA_DAILY_CAP", str(self.provider_daily_cap))))
 
     def _is_configured(self, cfg: ProviderConfig) -> bool:
         return bool(self._resolve_secret(cfg))
@@ -509,7 +538,8 @@ class HydraRouter:
                 continue
             state = self.states[cfg.name]
             self._roll_daily_counter(state)
-            if self.provider_daily_cap > 0 and state.daily_requests >= self.provider_daily_cap:
+            daily_cap = self.get_provider_daily_cap(cfg.name)
+            if daily_cap > 0 and state.daily_requests >= daily_cap:
                 continue
             if state.disabled_reason and not self._is_auth_reprobe_due(state, now):
                 continue
@@ -565,7 +595,15 @@ class HydraRouter:
             pass
         return False
 
-    def _record_success(self, provider_name: str, tier: str, latency_ms: float, remaining_reqs: Optional[int]) -> None:
+    def _record_success(
+        self,
+        provider_name: str,
+        tier: str,
+        latency_ms: float,
+        remaining_reqs: Optional[int],
+        tokens: int = 0,
+        cost_usd: float = 0.0,
+    ) -> None:
         st = self.states[provider_name]
         self._roll_daily_counter(st)
         st.daily_requests += 1
@@ -574,12 +612,29 @@ class HydraRouter:
         st.disabled_reason = None
         st.disabled_at = None
         st.last_error = None
+        st.last_failure_category = None
         st.last_latency_ms = latency_ms
         st.ewma_latency_ms = latency_ms if st.ewma_latency_ms <= 0 else round(0.3 * latency_ms + 0.7 * st.ewma_latency_ms, 2)
         if remaining_reqs is not None:
             st.remaining_requests = remaining_reqs
         self.active_provider = provider_name
         self.active_tier = tier
+        self.metrics.record_success(provider_name, latency_ms=latency_ms, tokens=tokens, cost_usd=cost_usd)
+
+    def classify_failure(self, exc: Exception, status_code: Optional[int] = None) -> str:
+        if isinstance(exc, TruncatedOutputError):
+            return "truncated_response"
+        if isinstance(exc, EmptyCompletionError):
+            return "empty_response"
+        if isinstance(exc, RequestLevelError):
+            return "request_validation"
+        if isinstance(exc, ProviderAuthError) or status_code in (401, 403):
+            return "authentication"
+        if isinstance(exc, BillingExhaustedError) or status_code == 402:
+            return "billing_exhausted"
+        if status_code == 429 or RATE_LIMIT_TEXT_RE.search(str(exc)):
+            return "rate_limit"
+        return "transient"
 
     def _record_failure(
         self,
@@ -590,32 +645,35 @@ class HydraRouter:
     ) -> str:
         now = self._now_fn()
         st = self.states[provider_name]
+        category = self.classify_failure(exc, status_code=status_code)
+        st.last_failure_category = category
+        self.metrics.record_failure(provider_name, category=category, error_msg=str(exc))
 
         # Request/output errors must NOT penalize provider health or trigger cooldowns
-        if isinstance(exc, (TruncatedOutputError, EmptyCompletionError, RequestLevelError)):
+        if category in ("truncated_response", "empty_response", "request_validation"):
             st.last_error = str(exc)[:180]
-            return "request_error_no_penalty"
+            return category
 
         st.fail_streak += 1
         st.last_latency_ms = None
         st.last_error = str(exc)[:180]
 
-        if isinstance(exc, ProviderAuthError) or status_code in (401, 403):
+        if category == "authentication":
             st.disabled_reason = f"Auth failure ({status_code or 401}): {str(exc)[:120]}"
             st.disabled_at = now
             st.cooldown_until = 0.0
-            return "auth_disabled"
+            return "authentication"
 
-        if isinstance(exc, BillingExhaustedError) or status_code == 402:
+        if category == "billing_exhausted":
             st.cooldown_until = now + 1800.0
             st.last_error = f"Billing/credits exhausted (402): {str(exc)[:140]}"
             return "billing_exhausted (1800s cooldown)"
 
-        if status_code == 429 or RATE_LIMIT_TEXT_RE.search(str(exc)):
+        if category == "rate_limit":
             backoff = min(120.0, (2.0 ** min(st.fail_streak, 6)) + random.uniform(0.25, 1.5))
             cooldown = max(retry_after or 0.0, backoff)
             st.cooldown_until = now + cooldown
-            return f"rate_limited ({cooldown:.1f}s cooldown)"
+            return f"rate_limit ({cooldown:.1f}s cooldown)"
 
         backoff = min(60.0, (1.5 * (2.0 ** min(st.fail_streak - 1, 5))) + random.uniform(0.15, 0.85))
         st.cooldown_until = now + backoff
@@ -768,7 +826,10 @@ class HydraRouter:
         for cfg in self.provider_configs:
             configured = self._is_configured(cfg)
             st = self.states[cfg.name]
-            healthy = configured and (not st.disabled_reason) and (now >= st.cooldown_until)
+            self._roll_daily_counter(st)
+            daily_cap = self.get_provider_daily_cap(cfg.name)
+            cap_ok = daily_cap <= 0 or st.daily_requests < daily_cap
+            healthy = configured and cap_ok and (not st.disabled_reason) and (now >= st.cooldown_until)
             statuses.append(
                 HydraProviderStatus(
                     name=cfg.name,
@@ -777,7 +838,10 @@ class HydraRouter:
                     healthy=healthy,
                     model=self._default_model_for_cfg(cfg, "actor"),
                     last_error=st.disabled_reason or st.last_error,
+                    last_failure_category=st.last_failure_category,
                     last_latency_ms=st.last_latency_ms,
+                    daily_requests=st.daily_requests,
+                    daily_cap=daily_cap,
                     capabilities={
                         "supports_json_mode": cfg.capabilities.supports_json_mode,
                         "supports_tool_calls": cfg.capabilities.supports_tool_calls,
@@ -797,6 +861,19 @@ class HydraRouter:
             if self._is_configured(cfg) and not st.disabled_reason and now >= st.cooldown_until:
                 return cfg.tier
         return "TIER_3"
+
+    def get_metrics_summary(self) -> dict[str, Any]:
+        summary = self.metrics.summary()
+        for cfg in self.provider_configs:
+            st = self.states[cfg.name]
+            self._roll_daily_counter(st)
+            if cfg.name in summary["providers"]:
+                summary["providers"][cfg.name]["daily_requests"] = st.daily_requests
+                summary["providers"][cfg.name]["daily_cap"] = self.get_provider_daily_cap(cfg.name)
+                summary["providers"][cfg.name]["configured"] = self._is_configured(cfg)
+        summary["active_provider"] = self.active_provider
+        summary["active_tier"] = self.active_tier
+        return summary
 
     async def _call_gemini(
         self,
@@ -1128,6 +1205,8 @@ class HydraRouter:
         require_tools: bool = False,
     ) -> HydraCompletion:
         errors: list[str] = []
+        request_errors: list[RequestLevelError] = []
+        provider_failures: list[str] = []
         allow_freellmapi = sensitivity != "secret"
         global_deadline = self._now_fn() + (deadline_seconds or self.global_deadline_seconds)
 
@@ -1137,7 +1216,9 @@ class HydraRouter:
         while True:
             remaining_budget = global_deadline - self._now_fn()
             if remaining_budget <= 0.25:
-                errors.append("Global Hydra completion deadline exceeded.")
+                msg = "Global Hydra completion deadline exceeded."
+                errors.append(msg)
+                provider_failures.append(msg)
                 if on_telemetry:
                     await on_telemetry("telemetry", "[HYDRA] Global completion deadline reached; halting failover cascade.")
                 break
@@ -1193,8 +1274,31 @@ class HydraRouter:
             if not secret:
                 continue
 
+            sem = self._semaphores[cfg.name]
+            slot_wait = min(self.semaphore_wait_seconds, max(0.1, remaining_budget - 0.1))
+            sem_acquired = False
+            try:
+                await asyncio.wait_for(sem.acquire(), timeout=slot_wait)
+                sem_acquired = True
+            except (asyncio.TimeoutError, TimeoutError):
+                busy_msg = f"{cfg.name}: concurrency slot busy after {slot_wait:.1f}s; skipping without health penalty"
+                errors.append(busy_msg)
+                provider_failures.append(busy_msg)
+                if on_telemetry:
+                    await on_telemetry("telemetry", f"[HYDRA] {cfg.name.upper()} slot saturated; routing to next candidate.")
+                continue
+
+            remaining_after_wait = global_deadline - self._now_fn()
+            if remaining_after_wait <= 0.25:
+                if sem_acquired:
+                    sem.release()
+                msg = "Global Hydra completion deadline exceeded after semaphore wait."
+                errors.append(msg)
+                provider_failures.append(msg)
+                break
+
             base_timeout = self.freellmapi_timeout_seconds if cfg.kind == "freellmapi" else self.timeout_seconds
-            hop_timeout = min(base_timeout, max(1.0, remaining_budget))
+            hop_timeout = min(base_timeout, max(1.0, remaining_after_wait))
 
             route_model = self._default_model_for_cfg(cfg, role)
             if on_telemetry:
@@ -1206,28 +1310,38 @@ class HydraRouter:
             used_model = route_model
             remaining_reqs: Optional[int] = None
 
-            sem = self._semaphores[cfg.name]
             try:
+                adapter = self.adapters[cfg.kind]
                 async with asyncio.timeout(hop_timeout):
-                    async with sem:
-                        if cfg.kind == "gemini":
-                            content, tokens, used_model, remaining_reqs = await self._call_gemini(
-                                secret, cfg, messages, json_mode, max_tokens=max_tokens, timeout_s=hop_timeout
-                            )
-                        elif cfg.kind == "freellmapi":
-                            content, tokens, used_model, routed_via, fallback_attempts, remaining_reqs = await self._call_freellmapi(
-                                secret, cfg, messages, role=role, max_tokens=max_tokens, timeout_s=hop_timeout, on_telemetry=on_telemetry
-                            )
-                            if routed_via:
-                                self.last_routed_via = routed_via
-                        else:
-                            content, tokens, used_model, remaining_reqs = await self._call_openai_compat(
-                                secret, cfg, messages, json_mode, max_tokens=max_tokens, timeout_s=hop_timeout
-                            )
+                    ad_res = await adapter.generate(
+                        secret=secret,
+                        cfg=cfg,
+                        messages=messages,
+                        json_mode=json_mode,
+                        max_tokens=max_tokens,
+                        timeout_s=hop_timeout,
+                        role=role,
+                        on_telemetry=on_telemetry,
+                    )
+                content = ad_res.content
+                tokens = ad_res.tokens
+                used_model = ad_res.model
+                remaining_reqs = ad_res.remaining_requests
+                routed_via = ad_res.routed_via
+                fallback_attempts = ad_res.fallback_attempts
+                if routed_via:
+                    self.last_routed_via = routed_via
 
                 latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
-                self._record_success(cfg.name, cfg.tier, latency_ms, remaining_reqs)
                 cost_est = round((float(tokens) / 1000.0) * cfg.capabilities.cost_per_1k_tokens_usd, 6)
+                self._record_success(
+                    cfg.name,
+                    cfg.tier,
+                    latency_ms,
+                    remaining_reqs,
+                    tokens=tokens,
+                    cost_usd=cost_est,
+                )
 
                 if on_telemetry:
                     if cfg.kind == "freellmapi" and routed_via:
@@ -1259,10 +1373,19 @@ class HydraRouter:
                 )
             except asyncio.CancelledError:
                 raise
+            except RequestLevelError as exc:
+                status_code = getattr(exc, "status_code", 400)
+                classification = self._record_failure(cfg.name, exc, status_code=status_code)
+                err_msg = f"{cfg.name}: RequestLevelError ({classification}) - {str(exc)[:140]}"
+                errors.append(err_msg)
+                request_errors.append(exc)
+                if on_telemetry:
+                    await on_telemetry("telemetry", f"[HYDRA REQUEST ERROR] {cfg.name.upper()} [{classification}]: {str(exc)[:100]}")
             except (asyncio.TimeoutError, TimeoutError) as exc:
                 classification = self._record_failure(cfg.name, exc, status_code=504)
                 err_msg = f"{cfg.name}: HopTimeout ({classification}) after {hop_timeout:.1f}s"
                 errors.append(err_msg)
+                provider_failures.append(err_msg)
                 if on_telemetry:
                     await on_telemetry("telemetry", f"[HYDRA FAILOVER] {cfg.name.upper()} [{classification}]: hop timeout ({hop_timeout:.1f}s)")
             except Exception as exc:
@@ -1271,12 +1394,19 @@ class HydraRouter:
                 classification = self._record_failure(cfg.name, exc, retry_after=retry_after, status_code=status_code)
                 err_msg = f"{cfg.name}: {type(exc).__name__} ({classification}) - {str(exc)[:140]}"
                 errors.append(err_msg)
+                provider_failures.append(err_msg)
                 if on_telemetry:
-                    prefix = "[HYDRA ALERT]" if classification == "auth_disabled" else "[HYDRA FAILOVER]"
+                    prefix = "[HYDRA ALERT]" if classification in ("authentication", "auth_disabled") else "[HYDRA FAILOVER]"
                     await on_telemetry(
                         "telemetry",
                         f"{prefix} {cfg.name.upper()} [{classification}]: {str(exc)[:100]}",
                     )
+            finally:
+                if sem_acquired:
+                    sem.release()
+
+        if request_errors and not provider_failures:
+            raise RequestLevelError("; ".join(str(e) for e in request_errors))
 
         # Tier 2: Low-Bandwidth Relay hook
         relay_reply = await self.relay.transmit_compact(messages[-1]["content"][:240] if messages else "")

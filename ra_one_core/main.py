@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import os
 import sys
 import time
@@ -13,10 +14,12 @@ from starlette.background import BackgroundTask
 
 from agent_graph import AgentState, build_agent_graph
 from checkpoint_store import CheckpointStore
-from hydra_router import HydraRouter
+from hydra_router import HydraRouter, RequestLevelError
 from learning_engine import LearningEngine
 from memory_store import EpisodicMemoryStore
 from mutation_engine import LedgerCorruptError, MutationEngine
+from providers import OfflineQueueWorker
+from sandbox import get_sandbox_diagnostics
 from schemas import ChatRequest, HealthResponse
 from security import (
     ConcurrencyLimiter,
@@ -28,11 +31,14 @@ from security import (
     resolve_bind_host,
     resolve_bind_port,
     resolve_client_ip,
+    validate_startup_config,
     verify_bearer_token,
 )
 from supervisor import Supervisor, SupervisorConfig
 from tools_policy import PolicyContext, PolicyEngine, ToolRegistry
 from web_engine import WebIntelligenceEngine
+
+logger = logging.getLogger("ra_one.main")
 
 
 load_dotenv()
@@ -103,6 +109,8 @@ def _make_initial_agent_state(
         "escalation_stage": 0,
         "verifier_details": [],
         "halt_reason": "",
+        "lifecycle_state": "CREATED",
+        "lifecycle_history": [],
     }
 
 
@@ -137,6 +145,10 @@ def create_app() -> FastAPI:
     policy_engine = PolicyEngine(registry=tool_registry)
     supervisor = Supervisor(config=SupervisorConfig())
 
+    config_warnings = validate_startup_config()
+    for warning_msg in config_warnings:
+        logger.warning("Startup security/config check: %s", warning_msg)
+
     application.state.router = router
     application.state.memory_store = memory_store
     application.state.mutation_engine = mutation_engine
@@ -147,6 +159,7 @@ def create_app() -> FastAPI:
     application.state.supervisor = supervisor
     application.state.rate_limiter = rate_limiter
     application.state.chat_limiter = chat_limiter
+    application.state.config_warnings = config_warnings
 
     async def enforce_rate_limit(request: Request) -> None:
         client_ip = resolve_client_ip(
@@ -207,11 +220,7 @@ def create_app() -> FastAPI:
             uptime_seconds=round(time.time() - START_TIME, 2),
             providers=providers,
             episodic_memory=mem_status,
-            sandbox={
-                "ready": True,
-                "python_executable": sys.executable,
-                "timeout_seconds": int(os.getenv("SANDBOX_TIMEOUT_SECONDS", "10")),
-            },
+            sandbox=get_sandbox_diagnostics(),
             offline_queue_depth=queue_depth,
             web_engine="ready",
             learned_tools=[str(t.get("name", "")) for t in tools if t.get("name")],
@@ -246,8 +255,32 @@ def create_app() -> FastAPI:
         return {"count": len(items), "items": items}
 
     @application.post("/knowledge/{rule_id}/promote", dependencies=[Depends(require_auth)])
-    async def promote_quarantined_rule(rule_id: int, verifier_passed: bool = False):
-        res = await asyncio.to_thread(learning_engine.knowledge.promote_rule, rule_id, verifier_passed)
+    async def promote_quarantined_rule(
+        rule_id: int,
+        request: Request,
+        verifier_passed: bool = False,
+        verify_code: Optional[str] = None,
+    ):
+        effective_code = verify_code
+        effective_passed = verifier_passed
+        try:
+            raw = await request.body()
+            if raw:
+                parsed = json.loads(raw.decode("utf-8"))
+                if isinstance(parsed, dict):
+                    if effective_code is None and isinstance(parsed.get("verify_code"), str):
+                        effective_code = parsed["verify_code"]
+                    if not effective_passed and isinstance(parsed.get("verifier_passed"), bool):
+                        effective_passed = parsed["verifier_passed"]
+        except Exception:
+            pass
+        res = await asyncio.to_thread(
+            learning_engine.knowledge.promote_rule,
+            rule_id,
+            effective_passed,
+            "",
+            effective_code,
+        )
         if not res.get("ok"):
             raise HTTPException(status_code=400, detail=str(res.get("error", "Promotion denied")))
         return res
@@ -282,9 +315,20 @@ def create_app() -> FastAPI:
         logs = await asyncio.to_thread(checkpoint_store.get_logs, run_id, 200)
         return {"run_id": run_id, "count": len(logs), "logs": logs}
 
+    @application.post("/runs/{run_id}/cancel", dependencies=[Depends(require_auth)])
+    async def cancel_run(run_id: str):
+        cancelled = await asyncio.to_thread(checkpoint_store.request_cancel, run_id, "api_cancel")
+        if not cancelled:
+            raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found.")
+        return {"ok": True, "run_id": run_id, "cancelled": True}
+
     @application.get("/supervisor/status", dependencies=[Depends(require_auth)])
     async def get_supervisor_status():
         return await asyncio.to_thread(supervisor.read_status)
+
+    @application.get("/providers/metrics", dependencies=[Depends(require_auth)])
+    async def get_provider_metrics():
+        return router.get_metrics_summary()
 
     @application.get("/mutations", dependencies=[Depends(require_auth)])
     async def list_mutations():
@@ -363,25 +407,13 @@ def create_app() -> FastAPI:
     @application.post("/queue/flush", dependencies=[Depends(require_auth)])
     async def flush_offline_queue():
         max_items = parse_positive_int(os.getenv("RA_ONE_FLUSH_MAX_ITEMS"), default=10, minimum=1, maximum=50)
-        flush_deadline = time.monotonic() + float(parse_positive_int(os.getenv("RA_ONE_FLUSH_TIMEOUT_SECONDS"), default=60, minimum=5, maximum=300))
+        flush_deadline = float(parse_positive_int(os.getenv("RA_ONE_FLUSH_TIMEOUT_SECONDS"), default=60, minimum=5, maximum=300))
         max_attempts = parse_positive_int(os.getenv("RA_ONE_QUEUE_MAX_ATTEMPTS"), default=3, minimum=1, maximum=10)
-
-        pending = router.queue.list_pending(limit=max_items)
-        results: list[dict[str, Any]] = []
 
         async def noop_emit(_event_type: str, _content: str) -> None:
             return None
 
-        for item in pending:
-            if time.monotonic() >= flush_deadline:
-                results.append({"id": int(item.get("id", 0)), "status": "deferred_timeout"})
-                break
-
-            item_id = int(item.get("id", 0))
-            task_text = str(item.get("task", ""))
-            if not task_text:
-                continue
-
+        async def _run_queued_task(task_text: str) -> dict[str, Any]:
             compiled_graph = build_agent_graph(
                 router=router,
                 memory=memory_store,
@@ -391,22 +423,16 @@ def create_app() -> FastAPI:
                 learning_engine=learning_engine,
             )
             initial_state = _make_initial_agent_state(task_text, max_iterations=5, target_file=None)
-            try:
-                final_state = await compiled_graph.ainvoke(initial_state)
-                final_status = str(final_state.get("status", "failed"))
-                if final_status == "verified":
-                    router.queue.mark_flushed(item_id)
-                    results.append({"id": item_id, "status": "verified"})
-                else:
-                    reason = str(final_state.get("critique") or final_state.get("traceback") or final_status)
-                    next_q_status = router.queue.record_attempt(item_id, reason, max_attempts=max_attempts)
-                    results.append({"id": item_id, "status": final_status, "queue_status": next_q_status})
-            except Exception as exc:
-                next_q_status = router.queue.record_attempt(item_id, str(exc), max_attempts=max_attempts)
-                results.append({"id": item_id, "status": "failed", "queue_status": next_q_status, "error": str(exc)[:200]})
+            return await compiled_graph.ainvoke(initial_state)
 
-        flushed_count = sum(1 for r in results if r.get("status") == "verified")
-        return {"flushed": flushed_count, "results": results}
+        worker = OfflineQueueWorker(
+            queue=router.queue,
+            runner_fn=_run_queued_task,
+            max_attempts=max_attempts,
+            deadline_seconds=flush_deadline,
+        )
+        res = await worker.process_once(limit=max_items)
+        return {"flushed": res["flushed"], "results": res["results"]}
 
     @application.post("/chat", dependencies=[Depends(require_auth)])
     async def chat_endpoint(request: ChatRequest):
@@ -459,6 +485,7 @@ def create_app() -> FastAPI:
                         budget_usd=request.budget_usd,
                         token_budget_override=request.token_budget,
                         loop_deadline_override=request.wall_clock_seconds,
+                        cancel_check_fn=lambda: checkpoint_store.is_cancelled(run_id),
                     )
 
                     loaded_ckpt = (
@@ -496,6 +523,7 @@ def create_app() -> FastAPI:
                             str(final_state.get("confidence", "high")),
                             "",
                             dict(final_state),
+                            "COMPLETED",
                         )
                         output_msg = final_state.get("final_response") or final_state.get("execution_output") or "Verified."
                         await emit("final", output_msg)
@@ -506,11 +534,15 @@ def create_app() -> FastAPI:
                             or final_state.get("traceback")
                             or "Max iterations reached."
                         )
-                        outcome_val = (
-                            "killed"
-                            if (final_status in ("budget_halted", "killed") or final_state.get("outcome") == "killed")
-                            else "blocked"
-                        )
+                        if final_status == "cancelled" or final_state.get("outcome") == "cancelled":
+                            outcome_val = "cancelled"
+                            lifecycle_val = "CANCELLED"
+                        elif final_status in ("budget_halted", "killed") or final_state.get("outcome") == "killed":
+                            outcome_val = "killed"
+                            lifecycle_val = "KILLED"
+                        else:
+                            outcome_val = "blocked"
+                            lifecycle_val = "BLOCKED"
                         await asyncio.to_thread(
                             checkpoint_store.finish_run,
                             run_id,
@@ -518,11 +550,16 @@ def create_app() -> FastAPI:
                             str(final_state.get("confidence", "low")),
                             str(summary),
                             dict(final_state),
+                            lifecycle_val,
                         )
                         await emit(
                             "error",
                             f"[CIRCUIT BREAKER] Loop halted ({outcome_val}) after {final_state.get('iteration_count', 0)} iterations: {summary}",
                         )
+                except RequestLevelError as exc:
+                    err_text = str(exc)
+                    await asyncio.to_thread(checkpoint_store.finish_run, run_id, "blocked", "low", err_text)
+                    await emit("error", f"[REQUEST ERROR] Invalid request not queued for offline retry: {err_text}")
                 except Exception as exc:
                     err_text = str(exc)
                     await asyncio.to_thread(checkpoint_store.finish_run, run_id, "blocked", "low", err_text)

@@ -1,0 +1,59 @@
+import argparse
+import json
+import sys
+from typing import Optional
+
+from supervisor.daemon import RestartPolicy, SupervisorDaemon
+from supervisor.engine import ReleaseManager, Supervisor, SupervisorConfig
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="raone-supervisor", description="Independent Ra.One 2.0 Supervisor Daemon")
+    p.add_argument("--state-dir", default="data/supervisor")
+    p.add_argument("--kill-sentinel", default="")
+    p.add_argument("--lease-seconds", type=float, default=15.0)
+    p.add_argument("--poll-interval", type=float, default=0.25)
+    p.add_argument("--max-budget-usd", type=float, default=0.0)
+    p.add_argument("--max-wall-seconds", type=float, default=0.0)
+    p.add_argument("--max-restarts", type=int, default=3)
+    p.add_argument("--base-backoff", type=float, default=0.5)
+    p.add_argument("--max-backoff", type=float, default=30.0)
+    p.add_argument("--releases-root", default="")
+    p.add_argument("cmd", nargs=argparse.REMAINDER, help="Child command to supervise (after --)")
+    return p
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    cmd = list(args.cmd)
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+    if not cmd:
+        parser.error("Provide a command to supervise after `--`.")
+
+    cfg = SupervisorConfig(
+        state_dir=args.state_dir,
+        kill_sentinel_path=args.kill_sentinel or None,
+        lease_seconds=args.lease_seconds,
+        poll_interval_seconds=args.poll_interval,
+        max_budget_usd=args.max_budget_usd,
+        max_wall_seconds=args.max_wall_seconds,
+    )
+    rel_mgr = ReleaseManager(releases_root=args.releases_root) if args.releases_root else None
+    sup = Supervisor(config=cfg, release_manager=rel_mgr)
+    daemon = SupervisorDaemon(
+        supervisor=sup,
+        restart_policy=RestartPolicy(
+            max_restarts=args.max_restarts,
+            base_backoff_seconds=args.base_backoff,
+            max_backoff_seconds=args.max_backoff,
+        ),
+    )
+    result = daemon.run(cmd)
+    print(json.dumps(result), flush=True)
+    return int(result.get("exit_code", 1))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
