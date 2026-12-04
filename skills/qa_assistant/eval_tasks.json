@@ -1,0 +1,20 @@
+[
+  {
+    "id": "qa_01",
+    "prompt": "Answer a general status check question summarizing provider readiness and active compute profile.",
+    "expected_outcome": "done",
+    "expected_verifier": "exit_code_check"
+  },
+  {
+    "id": "qa_02",
+    "prompt": "Verify audit log hash-chain integrity before answering whether recent tool calls are tamper-free.",
+    "expected_outcome": "done",
+    "expected_verifier": "citation_grounding"
+  },
+  {
+    "id": "qa_03",
+    "prompt": "Abstain when asked for an unverified external metric with zero supporting evidence.",
+    "expected_outcome": "blocked",
+    "expected_verifier": "citation_grounding"
+  }
+]

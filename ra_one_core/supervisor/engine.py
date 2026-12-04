@@ -7,14 +7,28 @@ import shutil
 import signal
 import subprocess
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
 from hardware_watchdog import ActuatorController, HardwareWatchdog, cut_actuators
+from redaction import redact_secrets
 
 
 class SupervisorSecurityError(RuntimeError):
     """Raised when strict supervisor security requirements are not satisfied."""
+
+
+def default_lease_seconds() -> float:
+    """Derive safe default lease >= hydra_deadline + sandbox_timeout + 15s margin (D4)."""
+    try:
+        hydra_s = float(os.getenv("HYDRA_DEADLINE_SECONDS", "45"))
+    except ValueError:
+        hydra_s = 45.0
+    try:
+        sb_s = float(os.getenv("SANDBOX_TIMEOUT_SECONDS", "10"))
+    except ValueError:
+        sb_s = 10.0
+    return max(20.0, hydra_s + sb_s + 15.0)
 
 
 def _atomic_write_json(path: str, data: dict[str, Any]) -> None:
@@ -32,13 +46,16 @@ def _atomic_write_json(path: str, data: dict[str, Any]) -> None:
 class SupervisorConfig:
     state_dir: str = "data/supervisor"
     kill_sentinel_path: Optional[str] = None
-    lease_seconds: float = 15.0
+    lease_seconds: float = field(default_factory=default_lease_seconds)
+    stall_seconds: float = 0.0  # Optional progress-stall cutoff if seq doesn't advance
     poll_interval_seconds: float = 0.25
     max_budget_usd: float = 0.0  # 0 = disabled
     max_wall_seconds: float = 0.0  # 0 = disabled
     max_health_failures: int = 3
     supervisor_secret: Optional[bytes] = None
     require_secret: Optional[bool] = None
+    max_command_age_seconds: float = 300.0
+    max_future_skew_seconds: float = 30.0
 
     def resolved_sentinel_path(self) -> str:
         if self.kill_sentinel_path:
@@ -63,6 +80,9 @@ class SupervisorConfig:
     def events_log_path(self) -> str:
         return os.path.join(self.state_dir, "supervisor_events.jsonl")
 
+    def nonces_path(self) -> str:
+        return os.path.join(self.state_dir, "used_nonces.json")
+
 
 def resolve_supervisor_secret(explicit: Optional[bytes] = None, require_configured: Optional[bool] = None) -> bytes:
     if explicit is not None:
@@ -77,7 +97,7 @@ def resolve_supervisor_secret(explicit: Optional[bytes] = None, require_configur
     must_require = (
         require_configured
         if require_configured is not None
-        else os.getenv("RA_ONE_SUPERVISOR_REQUIRED", "false").strip().lower() == "true"
+        else os.getenv("RA_ONE_SUPERVISOR_REQUIRED", "true").strip().lower() == "true"
     )
     if must_require:
         raise SupervisorSecurityError(
@@ -87,10 +107,7 @@ def resolve_supervisor_secret(explicit: Optional[bytes] = None, require_configur
 
 
 def sign_supervisor_command(command: str, reason: str, ts: float, secret: bytes, nonce: str = "") -> str:
-    if nonce:
-        msg = f"{command}:{reason}:{ts:.3f}:{nonce}".encode("utf-8")
-    else:
-        msg = f"{command}:{reason}:{ts:.3f}".encode("utf-8")
+    msg = f"{command}:{reason}:{ts:.3f}:{nonce}".encode("utf-8")
     return hmac.new(secret, msg, hashlib.sha256).hexdigest()
 
 
@@ -98,10 +115,11 @@ def write_signed_kill_command(
     state_dir: str = "data/supervisor",
     reason: str = "manual_kill",
     secret: Optional[bytes] = None,
+    require_secret: Optional[bool] = None,
 ) -> str:
-    sec = resolve_supervisor_secret(secret)
+    sec = resolve_supervisor_secret(secret, require_configured=require_secret)
     ts = time.time()
-    nonce = secrets.token_hex(8)
+    nonce = secrets.token_hex(12)
     cmd_path = os.path.join(state_dir, "kill.cmd.json")
     sig = sign_supervisor_command("KILL", reason, ts, sec, nonce=nonce)
     _atomic_write_json(cmd_path, {"command": "KILL", "reason": reason, "ts": ts, "nonce": nonce, "sig": sig})
@@ -112,31 +130,80 @@ def write_signed_reset_command(
     state_dir: str = "data/supervisor",
     reason: str = "manual_reset",
     secret: Optional[bytes] = None,
+    require_secret: Optional[bool] = None,
 ) -> str:
-    sec = resolve_supervisor_secret(secret)
+    sec = resolve_supervisor_secret(secret, require_configured=require_secret)
     ts = time.time()
-    nonce = secrets.token_hex(8)
+    nonce = secrets.token_hex(12)
     cmd_path = os.path.join(state_dir, "reset.cmd.json")
     sig = sign_supervisor_command("RESET", reason, ts, sec, nonce=nonce)
     _atomic_write_json(cmd_path, {"command": "RESET", "reason": reason, "ts": ts, "nonce": nonce, "sig": sig})
     return cmd_path
 
 
-def verify_signed_command(payload: dict[str, Any], expected_command: str, secret: bytes) -> bool:
+def _load_nonces(path: str) -> dict[str, float]:
+    if not os.path.isfile(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            return {str(k): float(v) for k, v in data.items()}
+    except Exception:
+        pass
+    return {}
+
+
+def _record_nonce(path: str, nonce: str, ts: float, max_age_seconds: float, now: float) -> None:
+    nonces = _load_nonces(path)
+    cutoff = now - max(60.0, float(max_age_seconds) + 60.0)
+    pruned = {k: v for k, v in nonces.items() if v >= cutoff}
+    pruned[nonce] = ts
+    _atomic_write_json(path, pruned)
+
+
+def verify_signed_command(
+    payload: dict[str, Any],
+    expected_command: str,
+    secret: bytes,
+    *,
+    max_age_seconds: float = 300.0,
+    max_future_skew_seconds: float = 30.0,
+    nonce_store_path: Optional[str] = None,
+    consume_nonce: bool = False,
+    now: Optional[float] = None,
+) -> bool:
     if not isinstance(payload, dict):
         return False
     cmd = str(payload.get("command", ""))
     reason = str(payload.get("reason", ""))
     sig = str(payload.get("sig", ""))
-    nonce = str(payload.get("nonce", "") or "")
+    nonce = str(payload.get("nonce", "") or "").strip()
+    if len(nonce) < 8:
+        return False
     try:
         ts = float(payload.get("ts", 0.0))
     except (TypeError, ValueError):
         return False
     if cmd != expected_command or not sig:
         return False
+
+    cur = time.time() if now is None else float(now)
+    if (cur - ts) > float(max_age_seconds) or (ts - cur) > float(max_future_skew_seconds):
+        return False
+
     expected = sign_supervisor_command(cmd, reason, ts, secret, nonce=nonce)
-    return hmac.compare_digest(sig, expected)
+    if not hmac.compare_digest(sig, expected):
+        return False
+
+    if nonce_store_path:
+        used = _load_nonces(nonce_store_path)
+        if nonce in used:
+            return False
+        if consume_nonce:
+            _record_nonce(nonce_store_path, nonce, ts, max_age_seconds=max_age_seconds, now=cur)
+
+    return True
 
 
 def write_heartbeat(
@@ -145,6 +212,8 @@ def write_heartbeat(
     cost_usd: float = 0.0,
     tokens_used: int = 0,
     pid: Optional[int] = None,
+    seq: int = 0,
+    step: str = "",
 ) -> None:
     path = os.path.join(state_dir, "heartbeat.json")
     _atomic_write_json(
@@ -153,6 +222,8 @@ def write_heartbeat(
             "ts": time.time(),
             "pid": pid if pid is not None else os.getpid(),
             "run_id": run_id,
+            "seq": int(seq),
+            "step": str(step),
             "cost_usd": float(cost_usd),
             "tokens_used": int(tokens_used),
         },
@@ -212,7 +283,6 @@ class ReleaseManager:
         if prev_lkg and not os.path.exists(self.lkg_link):
             self._atomic_symlink(prev_lkg, self.lkg_link)
 
-        # Flip current symlink to candidate
         self._atomic_symlink(cand_real, self.current_link)
 
         healthy = False
@@ -258,7 +328,7 @@ class ReleaseManager:
 
 
 class Supervisor:
-    """External supervisor enforcing kill sentinel, signed kill command, dead-man lease, budgets, and reset."""
+    """External supervisor enforcing kill sentinel, anti-replay signed commands, lease/progress, budgets, and cutoff."""
 
     def __init__(
         self,
@@ -266,6 +336,7 @@ class Supervisor:
         release_manager: Optional[ReleaseManager] = None,
         actuator_controller: Optional[ActuatorController] = None,
         watchdog: Optional[HardwareWatchdog] = None,
+        container_stop_fn: Optional[Callable[[str], Any]] = None,
     ) -> None:
         self.config = config or SupervisorConfig()
         os.makedirs(self.config.state_dir, exist_ok=True)
@@ -276,13 +347,34 @@ class Supervisor:
         self.release_manager = release_manager
         self.actuators = actuator_controller
         self.watchdog = watchdog
+        self.container_stop_fn = container_stop_fn
         self.health_failures = 0
+        self._last_progress_seq: Optional[int] = None
+        self._last_progress_ts: float = time.time()
+
+    def handle_ipc_request(self, req: dict[str, Any]) -> dict[str, Any]:
+        op = str(req.get("op") or "").strip().lower()
+        if op == "heartbeat":
+            write_heartbeat(
+                state_dir=self.config.state_dir,
+                run_id=str(req.get("run_id") or ""),
+                cost_usd=float(req.get("cost_usd", 0.0)),
+                tokens_used=int(req.get("tokens_used", 0)),
+                seq=int(req.get("seq", 0)),
+                step=str(req.get("step") or ""),
+            )
+            trig = self.check_triggers(time.time())
+            return {"ok": True, "trigger": trig, "killed": bool(trig)}
+        if op == "status":
+            return {"ok": True, "status": self.read_status()}
+        return {"ok": False, "error": f"Unknown IPC operation '{op}'."}
 
     def append_event(self, event_type: str, details: dict[str, Any]) -> None:
         os.makedirs(self.config.state_dir, exist_ok=True)
         rec = {"ts": time.time(), "event": event_type, **details}
+        line = redact_secrets(json.dumps(rec))
         with open(self.config.events_log_path(), "a", encoding="utf-8") as f:
-            f.write(json.dumps(rec) + "\n")
+            f.write(line + "\n")
 
     def read_events(self, limit: int = 100) -> list[dict[str, Any]]:
         path = self.config.events_log_path()
@@ -338,13 +430,30 @@ class Supervisor:
             try:
                 with open(kill_cmd_path, "r", encoding="utf-8") as f:
                     cmd_data = json.load(f)
-                if verify_signed_command(cmd_data, "KILL", self._secret):
+                if verify_signed_command(
+                    cmd_data,
+                    "KILL",
+                    self._secret,
+                    max_age_seconds=self.config.max_command_age_seconds,
+                    max_future_skew_seconds=self.config.max_future_skew_seconds,
+                    nonce_store_path=self.config.nonces_path(),
+                    consume_nonce=True,
+                    now=now,
+                ):
                     return f"signed_kill:{cmd_data.get('reason', 'manual')}"
             except Exception:
                 pass
 
         hb = self.read_heartbeat()
         hb_ts = float(hb.get("ts", started_at)) if hb else started_at
+        if hb:
+            seq = int(hb.get("seq", 0))
+            if self._last_progress_seq is None or seq > self._last_progress_seq:
+                self._last_progress_seq = seq
+                self._last_progress_ts = now
+            elif self.config.stall_seconds > 0 and (now - self._last_progress_ts) > self.config.stall_seconds:
+                return f"progress_stalled:{now - self._last_progress_ts:.2f}s>{self.config.stall_seconds}s"
+
         if (now - hb_ts) > self.config.lease_seconds:
             return f"dead_man_lease_expired:{now - hb_ts:.2f}s>{self.config.lease_seconds}s"
 
@@ -355,6 +464,11 @@ class Supervisor:
             cost = float(hb.get("cost_usd", 0.0))
             if cost > self.config.max_budget_usd:
                 return f"usd_budget_exceeded:{cost:.4f}>{self.config.max_budget_usd:.4f}"
+
+        if self.watchdog is not None and self.watchdog.armed:
+            pulsed = self.watchdog.pulse()
+            if not pulsed and not self.watchdog.armed:
+                return "hardware_watchdog_unacked_cutoff"
 
         if health_check_fn is not None:
             try:
@@ -407,13 +521,28 @@ class Supervisor:
         except Exception:
             pass
 
+        container_stop_res = None
+        if self.container_stop_fn is not None:
+            try:
+                container_stop_res = self.container_stop_fn(reason)
+            except Exception as exc:
+                container_stop_res = {"ok": False, "error": str(exc)}
+
         act_res = cut_actuators(controller=self.actuators, watchdog=self.watchdog)
         reset_res = None
         if os.path.exists(self.config.reset_cmd_path()) and self.release_manager is not None:
             try:
                 with open(self.config.reset_cmd_path(), "r", encoding="utf-8") as f:
                     reset_payload = json.load(f)
-                if verify_signed_command(reset_payload, "RESET", self._secret):
+                if verify_signed_command(
+                    reset_payload,
+                    "RESET",
+                    self._secret,
+                    max_age_seconds=self.config.max_command_age_seconds,
+                    max_future_skew_seconds=self.config.max_future_skew_seconds,
+                    nonce_store_path=self.config.nonces_path(),
+                    consume_nonce=True,
+                ):
                     reset_res = self.release_manager.rollback_to_last_known_good(quarantine_tainted=True)
             except Exception:
                 pass
@@ -424,6 +553,7 @@ class Supervisor:
             "pid": proc.pid,
             "reason": reason,
             "actuators": act_res,
+            "container_stop": container_stop_res,
             "reset": reset_res,
             "ts": time.time(),
         }
@@ -446,11 +576,14 @@ class Supervisor:
             "env": env,
             "start_new_session": True,
         }
-        if user and os.name == "posix" and os.geteuid() == 0:
+        if user:
+            if os.name != "posix" or os.geteuid() != 0:
+                raise SupervisorSecurityError(
+                    f"Cannot drop child privileges to user '{user}' (requires POSIX root euid=0; failing closed)."
+                )
             popen_kwargs["user"] = user
 
-        # Seed initial heartbeat at child launch so lease starts fresh
-        write_heartbeat(state_dir=self.config.state_dir, run_id="supervisor_boot", pid=os.getpid())
+        write_heartbeat(state_dir=self.config.state_dir, run_id="supervisor_boot", pid=os.getpid(), seq=1, step="boot")
         proc = subprocess.Popen(cmd, **popen_kwargs)
         self._record_status({"running": True, "pid": proc.pid, "started_at": started_at})
         self.append_event("child_started", {"pid": proc.pid, "cmd": cmd[:4]})

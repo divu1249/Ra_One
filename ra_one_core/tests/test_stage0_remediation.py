@@ -22,6 +22,7 @@ from hydra_router import (  # noqa: E402
     BillingExhaustedError,
     EmptyCompletionError,
     HydraRouter,
+    OfflineTaskQueue,
     ProviderAuthError,
     RequestLevelError,
     TruncatedOutputError,
@@ -315,6 +316,7 @@ class Stage0RemediationTests(unittest.TestCase):
         os.environ["GEMINI_API_KEY"] = "gem-key"
         os.environ["RA_ONE_SANDBOX_BACKEND"] = "subprocess"
         os.environ["RA_ONE_ALLOW_INSECURE_SUBPROCESS"] = "true"
+        os.environ["RA_ONE_SUPERVISOR_SECRET"] = "stage0-sup-secret-32b!"
         router = HydraRouter()
 
         self.assertEqual(router.classify_failure(TruncatedOutputError("cut")), "truncated_response")
@@ -336,6 +338,7 @@ class Stage0RemediationTests(unittest.TestCase):
 
         # Verify CLI also does NOT enqueue RequestLevelError into OfflineTaskQueue
         with tempfile.TemporaryDirectory() as tdir:
+            router.queue = OfflineTaskQueue(db_path=os.path.join(tdir, "queue.db"))
             with patch.object(router, "_call_gemini", side_effect=_bad_req):
                 summary = asyncio.run(
                     raone_cli.execute_task_once(

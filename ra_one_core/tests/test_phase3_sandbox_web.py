@@ -177,7 +177,7 @@ class Phase3SandboxAndWebTests(unittest.TestCase):
         self.assertEqual(extensions.get("sni_hostname"), "example.com")
 
     def test_jina_tier2_fallback_is_opt_in_only(self) -> None:
-        engine = WebIntelligenceEngine()
+        engine = WebIntelligenceEngine(allowed_domains={"example.com"})
         fetched_urls: list[str] = []
 
         async def _fake_fetch(url: str):

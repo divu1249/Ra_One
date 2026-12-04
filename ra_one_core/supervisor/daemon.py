@@ -42,7 +42,15 @@ class SupervisorDaemon:
         try:
             with open(path, "r", encoding="utf-8") as f:
                 payload = json.load(f)
-            return verify_signed_command(payload, "RESET", self.supervisor._secret)
+            return verify_signed_command(
+                payload,
+                "RESET",
+                self.supervisor._secret,
+                max_age_seconds=self.supervisor.config.max_command_age_seconds,
+                max_future_skew_seconds=self.supervisor.config.max_future_skew_seconds,
+                nonce_store_path=self.supervisor.config.nonces_path(),
+                consume_nonce=True,
+            )
         except Exception:
             return False
 

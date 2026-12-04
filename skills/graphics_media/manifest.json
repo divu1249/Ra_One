@@ -1,0 +1,11 @@
+{
+  "name": "graphics_media",
+  "domain": "media_processing",
+  "version": "1.0.0",
+  "description": "Contained inspection and analysis of images (PNG/JPEG/GIF/BMP), WAV audio, PDFs, and structured visual metadata.",
+  "allowed_capabilities": ["media_inspect", "workspace_read", "python_sandbox"],
+  "verifiers": ["media_header_check", "workspace_containment"],
+  "tags": ["image", "png", "jpeg", "audio", "wav", "pdf", "media", "ocr", "graphics", "dimensions"],
+  "requires_confirmation": false,
+  "supports_dry_run": true
+}

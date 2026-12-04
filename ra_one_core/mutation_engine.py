@@ -60,6 +60,39 @@ IMMUTABLE_KERNEL_FILES = {
     "ra_one_core/hardware_watchdog.py",
     "cli.py",
     "ra_one_core/cli.py",
+    "env_manager.py",
+    "ra_one_core/env_manager.py",
+    "redaction.py",
+    "ra_one_core/redaction.py",
+    "egress.py",
+    "ra_one_core/egress.py",
+    "workspace_manager.py",
+    "ra_one_core/workspace_manager.py",
+    "reasoning.py",
+    "ra_one_core/reasoning.py",
+    "audit_log.py",
+    "ra_one_core/audit_log.py",
+    "token_optimizer.py",
+    "ra_one_core/token_optimizer.py",
+    "grounding.py",
+    "ra_one_core/grounding.py",
+    "self_healing.py",
+    "ra_one_core/self_healing.py",
+    "profiles.py",
+    "ra_one_core/profiles.py",
+    "media.py",
+    "ra_one_core/media.py",
+    "skills_registry.py",
+    "ra_one_core/skills_registry.py",
+    "operator_service.py",
+    "ra_one_core/operator_service.py",
+    "security_pack.py",
+    "ra_one_core/security_pack.py",
+    "telemetry.py",
+    "ra_one_core/telemetry.py",
+    "simulation.py",
+    "ra_one_core/simulation.py",
+    "security_scope.toml",
     "raone.py",
     "ra_one_core/raone.py",
     "dockerfile",
@@ -91,6 +124,23 @@ IMMUTABLE_BASENAMES = {
     "verifiers.py",
     "hardware_watchdog.py",
     "cli.py",
+    "env_manager.py",
+    "redaction.py",
+    "egress.py",
+    "workspace_manager.py",
+    "reasoning.py",
+    "audit_log.py",
+    "token_optimizer.py",
+    "grounding.py",
+    "self_healing.py",
+    "profiles.py",
+    "media.py",
+    "skills_registry.py",
+    "operator_service.py",
+    "security_pack.py",
+    "telemetry.py",
+    "simulation.py",
+    "security_scope.toml",
     "raone.py",
     "dockerfile",
     "requirements.txt",
@@ -140,6 +190,39 @@ TIER_C_IMMUTABLE_FILES = {
     "ra_one_core/main.py",
     "cli.py",
     "ra_one_core/cli.py",
+    "env_manager.py",
+    "ra_one_core/env_manager.py",
+    "redaction.py",
+    "ra_one_core/redaction.py",
+    "egress.py",
+    "ra_one_core/egress.py",
+    "workspace_manager.py",
+    "ra_one_core/workspace_manager.py",
+    "reasoning.py",
+    "ra_one_core/reasoning.py",
+    "audit_log.py",
+    "ra_one_core/audit_log.py",
+    "token_optimizer.py",
+    "ra_one_core/token_optimizer.py",
+    "grounding.py",
+    "ra_one_core/grounding.py",
+    "self_healing.py",
+    "ra_one_core/self_healing.py",
+    "profiles.py",
+    "ra_one_core/profiles.py",
+    "media.py",
+    "ra_one_core/media.py",
+    "skills_registry.py",
+    "ra_one_core/skills_registry.py",
+    "operator_service.py",
+    "ra_one_core/operator_service.py",
+    "security_pack.py",
+    "ra_one_core/security_pack.py",
+    "telemetry.py",
+    "ra_one_core/telemetry.py",
+    "simulation.py",
+    "ra_one_core/simulation.py",
+    "security_scope.toml",
     "raone.py",
     "ra_one_core/raone.py",
     "dockerfile",
@@ -465,6 +548,96 @@ class MutationEngine:
             "candidate_dir": cand_dir,
             "used_git_worktree": used_git_worktree,
             "status": "candidate_verified",
+        }
+
+    def promote_tier_b_e2e(
+        self,
+        target_file: str,
+        new_code: str,
+        release_manager: Any,
+        health_check_fn: Any,
+        releases_root: str = ".raone_releases",
+        test_cmd: Optional[list[str]] = None,
+        canary_code: Optional[str] = None,
+        audit_fn: Optional[Any] = None,
+    ) -> dict[str, Any]:
+        """End-to-end Tier-B evolution: stage candidate -> test/canary -> audit -> supervisor promote -> auto-rollback (D9)."""
+        if not self.is_live_mutations_enabled():
+            return {
+                "ok": False,
+                "stage": "policy",
+                "reverted": False,
+                "error": "ALLOW_LIVE_MUTATIONS=true is required for end-to-end Tier-B promotion.",
+            }
+
+        staged = self.stage_tier_b_candidate(
+            target_file=target_file,
+            new_code=new_code,
+            releases_root=releases_root,
+            test_cmd=test_cmd,
+            canary_code=canary_code,
+        )
+        if not staged.get("ok"):
+            return {
+                "ok": False,
+                "stage": "stage_and_canary",
+                "reverted": False,
+                "error": staged.get("error", "Tier-B staging/canary failed"),
+                "staged": staged,
+            }
+
+        cand_dir = str(staged["candidate_dir"])
+        effective_audit_fn = audit_fn
+        if effective_audit_fn is None:
+            from audit_log import AuditLogger, default_tier_b_auditor
+
+            auditor_log = AuditLogger(os.path.join(self.base_dir, "data", "audit_log.jsonl"))
+            effective_audit_fn = lambda cdir, tfile, code: default_tier_b_auditor(cdir, tfile, code, audit_logger=auditor_log)
+
+        if effective_audit_fn is not None:
+            try:
+                audit_res = effective_audit_fn(cand_dir, target_file, new_code)
+            except Exception as exc:
+                audit_res = {"approved": False, "reason": str(exc)}
+            if isinstance(audit_res, bool):
+                approved = audit_res
+                audit_reason = "" if approved else "Independent audit rejected Tier-B candidate."
+            elif isinstance(audit_res, dict):
+                approved = bool(audit_res.get("approved"))
+                audit_reason = str(audit_res.get("reason") or audit_res.get("error") or "Independent audit rejected Tier-B candidate.")
+            else:
+                approved = bool(audit_res)
+                audit_reason = "Independent audit rejected Tier-B candidate."
+            if not approved:
+                return {
+                    "ok": False,
+                    "stage": "independent_audit",
+                    "reverted": False,
+                    "mutation_id": staged["mutation_id"],
+                    "candidate_dir": cand_dir,
+                    "error": audit_reason,
+                }
+
+        prom = release_manager.promote_release(cand_dir, health_check_fn)
+        if not prom.get("ok"):
+            return {
+                "ok": False,
+                "stage": "supervisor_promote",
+                "reverted": bool(prom.get("reverted", False)),
+                "mutation_id": staged["mutation_id"],
+                "candidate_dir": cand_dir,
+                "active_release": prom.get("active_release"),
+                "error": prom.get("error", "Supervisor promotion failed"),
+            }
+
+        return {
+            "ok": True,
+            "stage": "promoted",
+            "reverted": False,
+            "mutation_id": staged["mutation_id"],
+            "candidate_dir": cand_dir,
+            "active_release": prom.get("active_release"),
+            "last_known_good": prom.get("last_known_good"),
         }
 
     def is_audit_blocked_path(self, target_file: str) -> tuple[bool, str]:

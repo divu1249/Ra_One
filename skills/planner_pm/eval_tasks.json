@@ -1,0 +1,20 @@
+[
+  {
+    "id": "pm_01",
+    "prompt": "Decompose a multi-service migration roadmap into ordered PlanSteps with machine-checkable acceptance predicates.",
+    "expected_outcome": "done",
+    "expected_verifier": "plan_step_check_presence"
+  },
+  {
+    "id": "pm_02",
+    "prompt": "Compare two deployment options using explicit pre-mortem failure modes before selecting the lower-risk plan.",
+    "expected_outcome": "done",
+    "expected_verifier": "premortem_validation"
+  },
+  {
+    "id": "pm_03",
+    "prompt": "Trigger bounded replan cap when repeated plan revisions exceed max_replans.",
+    "expected_outcome": "blocked",
+    "expected_verifier": "bounded_replan_cap"
+  }
+]

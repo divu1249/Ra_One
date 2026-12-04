@@ -1,0 +1,11 @@
+{
+  "name": "professional_docs",
+  "domain": "technical_documentation",
+  "version": "1.0.0",
+  "description": "Write and audit accurate technical specifications, runbooks, ADR records, and secret-free engineering reports.",
+  "allowed_capabilities": ["workspace_read", "workspace_write", "redaction_scan"],
+  "verifiers": ["markdown_structure_check", "secret_redaction_check", "fact_grounding_check"],
+  "tags": ["documentation", "readme", "runbook", "adr", "report", "spec", "manual", "docs"],
+  "requires_confirmation": false,
+  "supports_dry_run": true
+}

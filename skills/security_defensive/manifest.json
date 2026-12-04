@@ -1,0 +1,11 @@
+{
+  "name": "security_defensive",
+  "domain": "defensive_security",
+  "version": "1.0.0",
+  "description": "Authorized defensive security hygiene: secret scanning, file permission auditing, HTTP security header checks, and scope enforcement.",
+  "allowed_capabilities": ["workspace_read", "security_audit", "header_inspection"],
+  "verifiers": ["security_scope_policy", "secret_redaction_check", "permission_audit"],
+  "tags": ["security", "defensive", "audit", "secrets", "headers", "permissions", "compliance", "hardening"],
+  "requires_confirmation": false,
+  "supports_dry_run": true
+}

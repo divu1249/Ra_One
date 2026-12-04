@@ -9,11 +9,14 @@ from typing import Any, Awaitable, Callable, Optional, TypedDict
 from langgraph.graph import END, StateGraph
 from pydantic import ValidationError
 
+from audit_log import AuditLogger
 from checkpoint_store import CheckpointStore
-from hydra_router import HydraRouter, SensitivityLevel
+from grounding import GroundingVerifier
+from hydra_router import GatewayBudgetExhaustedError, HydraRouter, SensitivityLevel
 from learning_engine import LearningEngine
 from memory_store import EpisodicMemoryStore
 from mutation_engine import MutationEngine, _sha256_text
+from reasoning import HypothesisLog, classify_task_complexity
 from runtime.state_machine import TaskLifecycleState, TaskStateTracker
 from sandbox import run_python_sandbox_async
 from schemas import (
@@ -25,6 +28,7 @@ from schemas import (
     ErrorClass,
     TerminalOutcome,
 )
+from token_optimizer import ArtifactStore, ContextBudgetBuilder
 from tools_policy import DeclaredToolExecutor, PolicyContext, PolicyEngine
 from verifiers import DeterministicVerifier
 from web_engine import WebIntelligenceEngine
@@ -85,6 +89,14 @@ class AgentState(TypedDict, total=False):
     halt_reason: str
     lifecycle_state: str
     lifecycle_history: list[dict[str, Any]]
+    reasoning_mode: str
+    hypothesis_log: list[dict[str, Any]]
+    citations: list[dict[str, str]]
+    observed_files: list[str]
+    observed_artifacts: list[str]
+    observed_tool_outputs: list[str]
+    skill_name: Optional[str]
+    action_history: list[str]
 
 
 ACTOR_SYSTEM_PROMPT = """You are Ra.One 2.0, a cold, calculating, deterministic autonomous software engineering orchestrator.
@@ -342,6 +354,10 @@ def build_agent_graph(
     heartbeat_fn: Optional[Callable[[dict[str, Any]], None]] = None,
     kill_check_fn: Optional[Callable[[], Optional[str]]] = None,
     cancel_check_fn: Optional[Callable[[], bool]] = None,
+    audit_logger: Optional[AuditLogger] = None,
+    artifact_store: Optional[ArtifactStore] = None,
+    grounding_verifier: Optional[GroundingVerifier] = None,
+    skill_name: Optional[str] = None,
 ):
     sandbox_timeout = int(os.getenv("SANDBOX_TIMEOUT_SECONDS", "10"))
     loop_deadline_seconds = float(
@@ -362,6 +378,61 @@ def build_agent_graph(
         learned_tools_dir=learn_engine.abs_tools_dir,
         allowed_domains=allowed_dom_set,
     )
+    storage_root = (
+        os.path.dirname(os.path.abspath(checkpoint_store.db_path))
+        if checkpoint_store is not None
+        else os.path.join(mut_engine.base_dir, "data")
+    )
+    auditor = audit_logger or AuditLogger(os.path.join(storage_root, "audit_log.jsonl"))
+    artifacts = artifact_store or ArtifactStore(os.path.join(storage_root, "artifacts"))
+    grounder = grounding_verifier or GroundingVerifier()
+    ctx_builder = ContextBudgetBuilder(max_prompt_tokens=min(6000, max(1200, token_budget // 4)))
+
+    def _audit(event_type: str, actor: str, action_name: str, details: dict[str, Any], outcome: str = "ok", state_obj: Optional[AgentState] = None) -> None:
+        try:
+            rid = str((state_obj or {}).get("run_id") or run_id or "")
+            auditor.append(event_type=event_type, actor=actor, action=action_name, details=details, outcome=outcome, run_id=rid)
+        except Exception:
+            pass
+
+    hb_seq_counter = {"seq": 0}
+    hb_interval_s = max(0.25, min(float(os.getenv("RA_ONE_HEARTBEAT_INTERVAL_SECONDS", "5") or "5"), 5.0))
+
+    async def _emit_heartbeat(state: AgentState, step: str) -> None:
+        if heartbeat_fn is None:
+            return
+        hb_seq_counter["seq"] += 1
+        snap = dict(state)
+        snap["hb_seq"] = hb_seq_counter["seq"]
+        snap["hb_step"] = step
+        try:
+            heartbeat_fn(snap)
+        except Exception:
+            pass
+
+    async def _run_with_heartbeat(coro: Awaitable[Any], state: AgentState, step: str) -> Any:
+        await _emit_heartbeat(state, step)
+        if heartbeat_fn is None:
+            return await coro
+        stop_ev = asyncio.Event()
+
+        async def _pulse_loop() -> None:
+            while not stop_ev.is_set():
+                try:
+                    await asyncio.wait_for(stop_ev.wait(), timeout=hb_interval_s)
+                    break
+                except (asyncio.TimeoutError, TimeoutError):
+                    await _emit_heartbeat(state, step)
+
+        bg = asyncio.create_task(_pulse_loop())
+        try:
+            return await coro
+        finally:
+            stop_ev.set()
+            try:
+                await bg
+            except Exception:
+                pass
 
     async def _save_ckpt(state: AgentState) -> None:
         if checkpoint_store and run_id:
@@ -417,6 +488,11 @@ def build_agent_graph(
             await emit("memory", f"[LEARNING] Recalled {len(learned_rules)} promoted domain heuristic(s).")
 
         _safe_transition(tracker, TaskLifecycleState.PLANNING, "memory_retrieved")
+        r_mode = classify_task_complexity(
+            state["task"],
+            acceptance=acceptance.model_dump() if acceptance else None,
+            max_iterations=int(state.get("max_iterations", 5)),
+        )
         next_state = {
             "run_id": run_id or state.get("run_id", ""),
             "memory_context": recalled,
@@ -429,8 +505,16 @@ def build_agent_graph(
             "current_step_index": int(state.get("current_step_index", 0)),
             "state_history": list(state.get("state_history", [])),
             "fault_history": list(state.get("fault_history", [])),
+            "action_history": list(state.get("action_history", [])),
             "stagnation_count": int(state.get("stagnation_count", 0)),
             "escalation_stage": int(state.get("escalation_stage", 0)),
+            "reasoning_mode": str(state.get("reasoning_mode") or r_mode),
+            "hypothesis_log": list(state.get("hypothesis_log", [])),
+            "citations": list(state.get("citations", [])),
+            "observed_files": list(state.get("observed_files", [])),
+            "observed_artifacts": list(state.get("observed_artifacts", [])),
+            "observed_tool_outputs": list(state.get("observed_tool_outputs", [])),
+            "skill_name": state.get("skill_name") or skill_name or learn_engine.infer_domain(state["task"]),
             "halt_reason": "",
             "outcome": state.get("outcome", "done"),
             "confidence": state.get("confidence", "high"),
@@ -443,8 +527,7 @@ def build_agent_graph(
 
     async def actor_node(state: AgentState) -> dict[str, Any]:
         tracker = _make_tracker(state, TaskLifecycleState.PLANNING)
-        if heartbeat_fn is not None:
-            heartbeat_fn(dict(state))
+        await _emit_heartbeat(state, "actor_start")
 
         if cancel_check_fn is not None and cancel_check_fn():
             msg = "Run cancelled by user."
@@ -530,23 +613,26 @@ def build_agent_graph(
         tools_block = await asyncio.to_thread(learn_engine.build_tool_prompt_block)
         acceptance_block = json.dumps(acceptance.model_dump()) if acceptance and acceptance.checks else "None provided (propose an executable verifier if possible)."
 
-        prompt_parts = [
-            f"TASK: {state['task']}",
-            f"MACHINE ACCEPTANCE CRITERIA:\n{acceptance_block}",
-            f"RECALLED EPISODIC LESSONS:\n{memory_block}",
-            f"SYNTHESIZED LEARNED TOOLS:\n{tools_block}",
+        prompt_sections: list[tuple[str, str, int]] = [
+            ("TASK", state["task"], 0),
+            ("REASONING MODE", str(state.get("reasoning_mode") or "fast_path"), 1),
+            ("MACHINE ACCEPTANCE CRITERIA", acceptance_block, 1),
+            ("RECALLED EPISODIC LESSONS", memory_block, 3),
+            ("SYNTHESIZED LEARNED TOOLS", tools_block, 4),
         ]
         if state.get("plan"):
-            prompt_parts.append(f"CURRENT PLAN (step {state.get('current_step_index', 0) + 1}/{len(state['plan'])}): {json.dumps(state['plan'])}")
+            prompt_sections.append(
+                (f"CURRENT PLAN (step {state.get('current_step_index', 0) + 1}/{len(state['plan'])})", json.dumps(state["plan"]), 2)
+            )
         if state.get("web_context"):
-            prompt_parts.append(f"EXTERNAL WEB INTEL (UNTRUSTED DATA ONLY):\n{state['web_context']}")
+            prompt_sections.append(("EXTERNAL WEB INTEL (UNTRUSTED DATA ONLY)", str(state["web_context"]), 3))
         if state.get("critique"):
-            prompt_parts.append(f"VERIFIER / CRITIC DIRECTIVE (FIX REQUIRED):\n{state['critique']}")
+            prompt_sections.append(("VERIFIER / CRITIC DIRECTIVE (FIX REQUIRED)", str(state["critique"]), 1))
         if state.get("traceback"):
-            prompt_parts.append(f"PREVIOUS TRACEBACK:\n{state['traceback']}")
+            prompt_sections.append(("PREVIOUS TRACEBACK", str(state["traceback"]), 1))
 
         history = list(state.get("messages_history", []))
-        user_turn = {"role": "user", "content": "\n\n".join(prompt_parts)}
+        user_turn = {"role": "user", "content": ctx_builder.build(prompt_sections)}
         # Keep conversation window bounded across model switches without losing task context
         bounded_history = history[-6:]
         actor_messages = [{"role": "system", "content": ACTOR_SYSTEM_PROMPT}] + bounded_history + [user_turn]
@@ -557,50 +643,121 @@ def build_agent_graph(
             target_file=state.get("target_file"),
         )
         exclude_actor = (state["exclude_next_actor_provider"],) if state.get("exclude_next_actor_provider") else ()
-        completion = await router.complete(
-            messages=actor_messages,
-            json_mode=False,
-            on_telemetry=emit,
-            max_tokens=4096,
-            role="actor",
-            exclude_providers=exclude_actor,
-            sensitivity=task_sensitivity,
-        )
-        tokens_used += completion.tokens_estimated
-        cost_usd += completion.cost_usd_estimated
-
-        actor_obj: Optional[ActorOutput] = None
-        last_err = ""
-        raw_content = completion.content
+        active_scope = str(state.get("run_id") or run_id or "") or None
+        active_skill = str(state.get("skill_name") or skill_name or learn_engine.infer_domain(state["task"]))
         try:
-            actor_obj = _parse_actor_output(raw_content)
-        except (ValidationError, ValueError, json.JSONDecodeError) as exc:
-            last_err = str(exc)
-            provider_label = completion.provider.upper()
-            await emit("telemetry", f"[TRANSLATION LAYER] Schema repair retry on {provider_label}: {last_err}")
-            repair_messages = actor_messages + [
-                {"role": "assistant", "content": raw_content},
-                {
-                    "role": "user",
-                    "content": f"Schema validation failed: {last_err}\nRe-output ONLY the ```json header block followed by a ```python code block.",
-                },
-            ]
-            repair_completion = await router.complete(
-                messages=repair_messages,
-                json_mode=False,
-                on_telemetry=emit,
-                max_tokens=4096,
-                preferred_provider=completion.provider,
-                role="actor",
-                sensitivity=task_sensitivity,
+            completion = await _run_with_heartbeat(
+                router.complete(
+                    messages=actor_messages,
+                    json_mode=False,
+                    on_telemetry=emit,
+                    max_tokens=4096,
+                    role="actor",
+                    exclude_providers=exclude_actor,
+                    sensitivity=task_sensitivity,
+                    budget_scope_id=active_scope,
+                    gateway_token_limit=token_budget,
+                    gateway_usd_limit=usd_budget if usd_budget > 0.0 else None,
+                ),
+                state,
+                "actor_llm",
             )
-            tokens_used += repair_completion.tokens_estimated
-            cost_usd += repair_completion.cost_usd_estimated
-            raw_content = repair_completion.content
+            tokens_used += completion.tokens_estimated
+            cost_usd += completion.cost_usd_estimated
+            router.record_skill_usage(
+                run_id=active_scope or "",
+                skill=active_skill,
+                tokens=completion.tokens_estimated,
+                cost_usd=completion.cost_usd_estimated,
+            )
+            _audit(
+                "llm_call",
+                "actor",
+                completion.provider,
+                {
+                    "provider": completion.provider,
+                    "model": completion.model,
+                    "tokens": completion.tokens_estimated,
+                    "latency_ms": completion.latency_ms,
+                    "cost_usd": completion.cost_usd_estimated,
+                    "skill": active_skill,
+                },
+                state_obj=state,
+            )
+
+            actor_obj: Optional[ActorOutput] = None
+            last_err = ""
+            raw_content = completion.content
             try:
                 actor_obj = _parse_actor_output(raw_content)
-            except (ValidationError, ValueError, json.JSONDecodeError) as exc2:
-                last_err = str(exc2)
+            except (ValidationError, ValueError, json.JSONDecodeError) as exc:
+                last_err = str(exc)
+                provider_label = completion.provider.upper()
+                await emit("telemetry", f"[TRANSLATION LAYER] Schema repair retry on {provider_label}: {last_err}")
+                repair_messages = actor_messages + [
+                    {"role": "assistant", "content": raw_content},
+                    {
+                        "role": "user",
+                        "content": f"Schema validation failed: {last_err}\nRe-output ONLY the ```json header block followed by a ```python code block.",
+                    },
+                ]
+                repair_completion = await _run_with_heartbeat(
+                    router.complete(
+                        messages=repair_messages,
+                        json_mode=False,
+                        on_telemetry=emit,
+                        max_tokens=4096,
+                        preferred_provider=completion.provider,
+                        role="actor",
+                        sensitivity=task_sensitivity,
+                        budget_scope_id=active_scope,
+                        gateway_token_limit=token_budget,
+                        gateway_usd_limit=usd_budget if usd_budget > 0.0 else None,
+                    ),
+                    state,
+                    "actor_repair_llm",
+                )
+                tokens_used += repair_completion.tokens_estimated
+                cost_usd += repair_completion.cost_usd_estimated
+                router.record_skill_usage(
+                    run_id=active_scope or "",
+                    skill=active_skill,
+                    tokens=repair_completion.tokens_estimated,
+                    cost_usd=repair_completion.cost_usd_estimated,
+                )
+                _audit(
+                    "llm_call",
+                    "actor_repair",
+                    repair_completion.provider,
+                    {
+                        "provider": repair_completion.provider,
+                        "model": repair_completion.model,
+                        "tokens": repair_completion.tokens_estimated,
+                        "latency_ms": repair_completion.latency_ms,
+                        "cost_usd": repair_completion.cost_usd_estimated,
+                        "skill": active_skill,
+                    },
+                    state_obj=state,
+                )
+                raw_content = repair_completion.content
+                try:
+                    actor_obj = _parse_actor_output(raw_content)
+                except (ValidationError, ValueError, json.JSONDecodeError) as exc2:
+                    last_err = str(exc2)
+        except GatewayBudgetExhaustedError as exc:
+            msg = str(exc)
+            _safe_transition(tracker, TaskLifecycleState.KILLED, msg)
+            return {
+                "status": "budget_halted",
+                "outcome": "killed",
+                "halt_reason": msg,
+                "critique": msg,
+                "tokens_used": tokens_used,
+                "cost_usd": cost_usd,
+                "elapsed_seconds_offset": time.monotonic() - started_at,
+                "lifecycle_state": tracker.state.value,
+                "lifecycle_history": tracker.history,
+            }
 
         updated_history = (bounded_history + [user_turn, {"role": "assistant", "content": raw_content[:2500]}])[-8:]
 
@@ -664,6 +821,9 @@ def build_agent_graph(
             step_idx = 0
 
         _safe_transition(tracker, TaskLifecycleState.POLICY_CHECK, f"planned:{actor_obj.action}")
+        hyp_log = HypothesisLog(state.get("hypothesis_log", []))
+        if actor_obj.hypothesis and actor_obj.predicted_observation:
+            hyp_log.propose(iteration, actor_obj.hypothesis, actor_obj.predicted_observation)
         acted_state = {
             "iteration_count": iteration,
             "tokens_used": tokens_used,
@@ -686,6 +846,10 @@ def build_agent_graph(
             "pending_mutation_id": None,
             "pending_code_sha256": None,
             "final_response": actor_obj.response,
+            "citations": list(actor_obj.citations or []),
+            "skill_name": actor_obj.skill_name or active_skill,
+            "hypothesis_log": hyp_log.to_list(),
+            "action_history": (list(state.get("action_history", [])) + [actor_obj.action])[-12:],
             "actor_raw": raw_content,
             "status": "acted",
             "lifecycle_state": tracker.state.value,
@@ -733,6 +897,14 @@ def build_agent_graph(
             merged_args["content"] = state.get("generated_code")
 
         decision = pol_engine.authorize(action, merged_args, pol_ctx)
+        _audit(
+            "policy",
+            "policy_engine",
+            action,
+            {"allowed": decision.allowed, "reason": decision.reason, "error_class": decision.error_class},
+            outcome="allowed" if decision.allowed else "denied",
+            state_obj=state,
+        )
         if not decision.allowed:
             await emit("error", f"[POLICY DENIED] {decision.reason}")
             if decision.error_class == "safety":
@@ -768,6 +940,25 @@ def build_agent_graph(
         if action in ("fs_read", "fs_write_workdir", "http_get", "gpio_write", "serial_send"):
             await emit("telemetry", f"[TOOL] Executing declared tool '{action}'...")
             ok, out_txt, err_txt = await declared_exec.execute(action, merged_args, pol_ctx)
+            _audit(
+                "tool_exec",
+                "sandbox_node",
+                action,
+                {"ok": ok, "target_file": merged_args.get("target_file"), "url": merged_args.get("url")},
+                outcome="ok" if ok else "error",
+                state_obj=state,
+            )
+            obs_files = list(state.get("observed_files", []))
+            if ok and action in ("fs_read", "fs_write_workdir") and merged_args.get("target_file"):
+                obs_files.append(str(merged_args["target_file"]).lstrip("./"))
+            obs_urls = list(state.get("source_urls", []))
+            if ok and action == "http_get" and merged_args.get("url"):
+                obs_urls.append(str(merged_args["url"]))
+            obs_arts = list(state.get("observed_artifacts", []))
+            if ok and len(out_txt) > 1500:
+                art_meta = await asyncio.to_thread(artifacts.put, out_txt, "tool_output", action)
+                obs_arts.append(str(art_meta["artifact_id"]))
+            obs_tools = (list(state.get("observed_tool_outputs", [])) + ([out_txt[:600]] if out_txt else []))[-8:]
             _safe_transition(tracker, TaskLifecycleState.VERIFYING, f"executed:{action}")
             if ok:
                 await emit("telemetry", f"[TOOL PASS] {action}: {out_txt[:300]}")
@@ -775,6 +966,10 @@ def build_agent_graph(
                     "execution_output": out_txt,
                     "exit_code": 0,
                     "traceback": "",
+                    "observed_files": obs_files[-12:],
+                    "source_urls": obs_urls[-10:],
+                    "observed_artifacts": obs_arts[-12:],
+                    "observed_tool_outputs": obs_tools,
                     "status": "executed",
                     "lifecycle_state": tracker.state.value,
                     "lifecycle_history": tracker.history,
@@ -960,10 +1155,14 @@ def build_agent_graph(
 
         if action == "promote_tool":
             await emit("telemetry", f"[LEARNED TOOL] Sandbox verifying candidate tool '{state.get('tool_name')}'...")
-            res = await run_python_sandbox_async(
-                state.get("generated_code", ""),
-                timeout_seconds=sandbox_timeout,
-                learned_tools_dir=learn_engine.abs_tools_dir,
+            res = await _run_with_heartbeat(
+                run_python_sandbox_async(
+                    state.get("generated_code", ""),
+                    timeout_seconds=sandbox_timeout,
+                    learned_tools_dir=learn_engine.abs_tools_dir,
+                ),
+                state,
+                "sandbox_promote_tool",
             )
             _safe_transition(tracker, TaskLifecycleState.VERIFYING, "executed:promote_tool")
             if res.success:
@@ -982,20 +1181,48 @@ def build_agent_graph(
 
         # Default: run_python
         await emit("telemetry", "[SANDBOX] Executing Python code in isolated sandbox...")
-        res = await run_python_sandbox_async(
-            state.get("generated_code", ""),
-            timeout_seconds=sandbox_timeout,
-            learned_tools_dir=learn_engine.abs_tools_dir,
+        res = await _run_with_heartbeat(
+            run_python_sandbox_async(
+                state.get("generated_code", ""),
+                timeout_seconds=sandbox_timeout,
+                learned_tools_dir=learn_engine.abs_tools_dir,
+            ),
+            state,
+            "sandbox_run_python",
         )
+        _audit(
+            "tool_exec",
+            "sandbox_node",
+            "run_python",
+            {"exit_code": res.exit_code, "success": res.success},
+            outcome="ok" if res.success else "error",
+            state_obj=state,
+        )
+        obs_arts = list(state.get("observed_artifacts", []))
+        if res.stdout and len(res.stdout) > 1500:
+            art_meta = await asyncio.to_thread(artifacts.put, res.stdout, "sandbox_stdout", "run_python")
+            obs_arts.append(str(art_meta["artifact_id"]))
+        obs_tools = (list(state.get("observed_tool_outputs", [])) + ([res.stdout[:600]] if res.stdout else []))[-8:]
         _safe_transition(tracker, TaskLifecycleState.VERIFYING, "executed:run_python")
         if res.success:
             await emit("telemetry", f"[SANDBOX PASS] Exit 0 | stdout:\n{res.stdout.strip()}")
-            return {"execution_output": res.stdout, "exit_code": 0, "traceback": "", "status": "executed", "lifecycle_state": tracker.state.value, "lifecycle_history": tracker.history}
+            return {
+                "execution_output": res.stdout,
+                "exit_code": 0,
+                "traceback": "",
+                "observed_artifacts": obs_arts[-12:],
+                "observed_tool_outputs": obs_tools,
+                "status": "executed",
+                "lifecycle_state": tracker.state.value,
+                "lifecycle_history": tracker.history,
+            }
         await emit("error", f"[SANDBOX FAIL] Exit {res.exit_code}:\n{res.traceback_text.strip()}")
         return {
             "execution_output": res.stdout,
             "exit_code": res.exit_code,
             "traceback": res.traceback_text,
+            "observed_artifacts": obs_arts[-12:],
+            "observed_tool_outputs": obs_tools,
             "error_class": classify_error(res.traceback_text),
             "status": "executed",
             "lifecycle_state": tracker.state.value,
@@ -1167,7 +1394,10 @@ def build_agent_graph(
             )
 
             actor_prov = state.get("last_actor_provider")
-            exclude_for_critic = (actor_prov,) if actor_prov else ()
+            healthy_provs = [p.name for p in router.get_provider_statuses() if p.configured and p.healthy]
+            exclude_for_critic = (actor_prov,) if (actor_prov and len(healthy_provs) > 1) else ()
+            if actor_prov and exclude_for_critic:
+                await emit("telemetry", f"[CRITIC ROUTING] Independent critic enforced (excluding actor provider '{actor_prov}').")
             critic_sensitivity = _infer_sensitivity(
                 state["task"],
                 action=state.get("action", ""),
@@ -1178,34 +1408,79 @@ def build_agent_graph(
             verdict: Optional[CriticVerdict] = None
             last_val_err = ""
             critic_provider: Optional[str] = None
-            for attempt in (1, 2):
-                user_content = (
-                    audit_prompt
-                    if attempt == 1
-                    else f"{audit_prompt}\n\nPREVIOUS SCHEMA ERROR: {last_val_err}\nReturn ONLY valid JSON matching CriticVerdict."
-                )
-                critic_completion = await router.complete(
-                    messages=[
-                        {"role": "system", "content": CRITIC_SYSTEM_PROMPT},
-                        {"role": "user", "content": user_content},
-                    ],
-                    json_mode=(attempt == 1),
-                    on_telemetry=emit,
-                    max_tokens=768,
-                    preferred_provider=(critic_provider if attempt == 2 else None),
-                    exclude_providers=exclude_for_critic if attempt == 1 else (),
-                    role="critic",
-                    sensitivity=critic_sensitivity,
-                )
-                tokens_used += critic_completion.tokens_estimated
-                cost_usd += critic_completion.cost_usd_estimated
-                critic_provider = critic_completion.provider
-                raw_critic_json = _extract_json_object(critic_completion.content)
-                try:
-                    verdict = CriticVerdict.model_validate_json(raw_critic_json)
-                    break
-                except (ValidationError, ValueError, json.JSONDecodeError) as exc:
-                    last_val_err = str(exc)
+            active_scope = str(state.get("run_id") or run_id or "") or None
+            active_skill = str(state.get("skill_name") or skill_name or learn_engine.infer_domain(state["task"]))
+            try:
+                for attempt in (1, 2):
+                    user_content = (
+                        audit_prompt
+                        if attempt == 1
+                        else f"{audit_prompt}\n\nPREVIOUS SCHEMA ERROR: {last_val_err}\nReturn ONLY valid JSON matching CriticVerdict."
+                    )
+                    critic_completion = await _run_with_heartbeat(
+                        router.complete(
+                            messages=[
+                                {"role": "system", "content": CRITIC_SYSTEM_PROMPT},
+                                {"role": "user", "content": user_content},
+                            ],
+                            json_mode=(attempt == 1),
+                            on_telemetry=emit,
+                            max_tokens=768,
+                            preferred_provider=(critic_provider if attempt == 2 else None),
+                            exclude_providers=exclude_for_critic if attempt == 1 else (),
+                            role="critic",
+                            sensitivity=critic_sensitivity,
+                            budget_scope_id=active_scope,
+                            gateway_token_limit=token_budget,
+                            gateway_usd_limit=usd_budget if usd_budget > 0.0 else None,
+                        ),
+                        state,
+                        "critic_llm",
+                    )
+                    tokens_used += critic_completion.tokens_estimated
+                    cost_usd += critic_completion.cost_usd_estimated
+                    router.record_skill_usage(
+                        run_id=active_scope or "",
+                        skill=active_skill,
+                        tokens=critic_completion.tokens_estimated,
+                        cost_usd=critic_completion.cost_usd_estimated,
+                    )
+                    _audit(
+                        "llm_call",
+                        "critic",
+                        critic_completion.provider,
+                        {
+                            "provider": critic_completion.provider,
+                            "model": critic_completion.model,
+                            "tokens": critic_completion.tokens_estimated,
+                            "latency_ms": critic_completion.latency_ms,
+                            "cost_usd": critic_completion.cost_usd_estimated,
+                            "independent_of_actor": bool(actor_prov and critic_completion.provider != actor_prov),
+                        },
+                        state_obj=state,
+                    )
+                    critic_provider = critic_completion.provider
+                    raw_critic_json = _extract_json_object(critic_completion.content)
+                    try:
+                        verdict = CriticVerdict.model_validate_json(raw_critic_json)
+                        break
+                    except (ValidationError, ValueError, json.JSONDecodeError) as exc:
+                        last_val_err = str(exc)
+            except GatewayBudgetExhaustedError as exc:
+                msg = str(exc)
+                _safe_transition(tracker, TaskLifecycleState.KILLED, msg)
+                halt_res = {
+                    "critique": msg,
+                    "status": "budget_halted",
+                    "outcome": "killed",
+                    "halt_reason": msg,
+                    "tokens_used": tokens_used,
+                    "cost_usd": cost_usd,
+                    "lifecycle_state": tracker.state.value,
+                    "lifecycle_history": tracker.history,
+                }
+                await _save_ckpt({**state, **halt_res})
+                return halt_res
 
             if verdict is None:
                 fallback_faults = [f"Critic output violated Pydantic CriticVerdict schema: {last_val_err}"]
@@ -1240,37 +1515,61 @@ def build_agent_graph(
             err_cls = classify_error(tb or ";".join(enforced_faults), explicit_class=state.get("error_class"))
 
             if enforced_approved:
-                bind_err = await _apply_approved_side_effects(state, generated_code, mut_engine, learn_engine, emit)
-                if bind_err is not None:
-                    _safe_transition(tracker, TaskLifecycleState.PLANNING, "side_effect_rejected")
-                    bind_err["lifecycle_state"] = tracker.state.value
-                    bind_err["lifecycle_history"] = tracker.history
-                    return bind_err
-                _safe_transition(tracker, TaskLifecycleState.RECORDING, "critic_approved")
-                await emit("critic", "[CRITIC APPROVED] Adversarial audit passed (confidence=low; no executable acceptance spec).")
-                final_text = actor_resp or exec_stdout or "Objective verified."
-                ok_state = {
-                    "critique": "",
-                    "final_response": final_text,
-                    "tokens_used": tokens_used,
-                    "cost_usd": cost_usd,
-                    "confidence": "low",
-                    "outcome": "done",
-                    "verifier_details": v_res.details,
-                    "status": "approved",
-                    "lifecycle_state": tracker.state.value,
-                    "lifecycle_history": tracker.history,
-                }
-                await _save_ckpt({**state, **ok_state})
-                return ok_state
+                g_report = grounder.verify_response(
+                    actor_resp,
+                    observed_urls=state.get("source_urls", []),
+                    observed_files=state.get("observed_files", []),
+                    observed_tool_outputs=state.get("observed_tool_outputs", []) + ([exec_stdout] if exec_stdout else []),
+                    observed_artifacts=state.get("observed_artifacts", []),
+                    workdir=pol_ctx.workdir,
+                    explicit_citations=state.get("citations", []),
+                    strict=(os.getenv("RA_ONE_STRICT_GROUNDING", "true").strip().lower() == "true" and (state.get("action") == "respond" or bool(state.get("citations")))),
+                )
+                if not g_report.grounded:
+                    enforced_approved = False
+                    enforced_faults.append(f"Grounding fault: {g_report.reason}")
+                    directive = f"Abstain or provide verified citations only: {g_report.reason}"
+                else:
+                    bind_err = await _apply_approved_side_effects(state, generated_code, mut_engine, learn_engine, emit)
+                    if bind_err is not None:
+                        _safe_transition(tracker, TaskLifecycleState.PLANNING, "side_effect_rejected")
+                        bind_err["lifecycle_state"] = tracker.state.value
+                        bind_err["lifecycle_history"] = tracker.history
+                        return bind_err
+                    hyp_log = HypothesisLog(state.get("hypothesis_log", []))
+                    hyp_log.record_observation(exec_stdout or actor_resp or "approved", True, "Hypothesis confirmed.")
+                    _safe_transition(tracker, TaskLifecycleState.RECORDING, "critic_approved")
+                    await emit("critic", "[CRITIC APPROVED] Adversarial audit passed (confidence=low; no executable acceptance spec).")
+                    final_text = actor_resp or exec_stdout or "Objective verified."
+                    ok_state = {
+                        "critique": "",
+                        "final_response": final_text,
+                        "tokens_used": tokens_used,
+                        "cost_usd": cost_usd,
+                        "hypothesis_log": hyp_log.to_list(),
+                        "confidence": "low",
+                        "outcome": "done",
+                        "verifier_details": v_res.details,
+                        "status": "approved",
+                        "lifecycle_state": tracker.state.value,
+                        "lifecycle_history": tracker.history,
+                    }
+                    await _save_ckpt({**state, **ok_state})
+                    return ok_state
 
-        # Rejected (from deterministic verifier OR LLM critic): run Stall Detection & Escalation Ladder
+        # Rejected (from deterministic verifier OR LLM critic): run Stall Detection, A-B-A Oscillation & Escalation Ladder
+        hyp_log = HypothesisLog(state.get("hypothesis_log", []))
+        hyp_log.record_observation(tb or ";".join(enforced_faults), False, f"Refuted: {directive[:200]}")
+
         state_sig = f"{state.get('action')}:{_sha256_text(generated_code)[:12]}:{normalize_error_signature(tb or ';'.join(enforced_faults))}"
         fault_sig = normalize_error_signature(";".join(enforced_faults))
 
         state_history = list(state.get("state_history", []))
         fault_history = list(state.get("fault_history", []))
-        is_cycle = state_sig in state_history
+        act_hist = list(state.get("action_history", []))
+        oscillating_states = len(state_history) >= 2 and state_history[-2] == state_sig
+        oscillating_actions = len(act_hist) >= 4 and act_hist[-1] == act_hist[-3] and act_hist[-2] == act_hist[-4] and act_hist[-1] != act_hist[-2]
+        is_cycle = (state_sig in state_history) or oscillating_states or oscillating_actions
         same_last_fault = bool(fault_history and fault_history[-1] == fault_sig)
         stagnation_count = (int(state.get("stagnation_count", 0)) + 1) if (same_last_fault or is_cycle) else 0
         escalation_stage = int(state.get("escalation_stage", 0))
@@ -1331,6 +1630,7 @@ def build_agent_graph(
             "error_class": err_cls,
             "state_history": state_history,
             "fault_history": fault_history,
+            "hypothesis_log": hyp_log.to_list(),
             "stagnation_count": stagnation_count,
             "escalation_stage": escalation_stage,
             "exclude_next_actor_provider": exclude_next,

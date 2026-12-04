@@ -1,0 +1,11 @@
+{
+  "name": "webdev_fullstack",
+  "domain": "web_development",
+  "version": "1.0.0",
+  "description": "Design, verify, and debug Python FastAPI backends, TypeScript proxies, API schemas, and full-stack builds.",
+  "allowed_capabilities": ["python_sandbox", "workspace_read", "workspace_write", "local_http_test"],
+  "verifiers": ["pytest_or_unittest", "tsc_build_check", "http_contract_check"],
+  "tags": ["webdev", "fullstack", "fastapi", "express", "typescript", "api", "html", "css", "react", "vite"],
+  "requires_confirmation": false,
+  "supports_dry_run": true
+}

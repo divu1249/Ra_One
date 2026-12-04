@@ -24,6 +24,7 @@ from providers.adapters import (
     ProviderMetricsCollector,
 )
 from schemas import HydraProviderStatus
+from token_optimizer import SkillCostTracker
 
 
 logger = logging.getLogger("ra_one.hydra")
@@ -54,6 +55,10 @@ class ProviderAuthError(RuntimeError):
 
 class BillingExhaustedError(RuntimeError):
     """Raised on HTTP 402 billing/credit exhaustion."""
+
+
+class GatewayBudgetExhaustedError(RuntimeError):
+    """Raised when provider-gateway token or USD ceiling is reached independently of AgentState."""
 
 
 @dataclass
@@ -139,13 +144,17 @@ class OfflineTaskQueue:
                 cols = {row[1] for row in conn.execute("PRAGMA table_info(offline_tasks)").fetchall()}
                 if "attempts" not in cols:
                     conn.execute("ALTER TABLE offline_tasks ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
+                if "next_attempt_at" not in cols:
+                    conn.execute("ALTER TABLE offline_tasks ADD COLUMN next_attempt_at REAL NOT NULL DEFAULT 0.0")
 
-    def enqueue(self, task: str, reason: str) -> int:
+    def enqueue(self, task: str, reason: str, delay_seconds: float = 0.0) -> int:
+        now = time.time()
+        next_at = now + max(0.0, float(delay_seconds))
         with contextlib.closing(self._connect()) as conn:
             with conn:
                 cur = conn.execute(
-                    "INSERT INTO offline_tasks (task, reason, created_at, status, attempts) VALUES (?, ?, ?, 'queued', 0)",
-                    (task, reason, time.time()),
+                    "INSERT INTO offline_tasks (task, reason, created_at, status, attempts, next_attempt_at) VALUES (?, ?, ?, 'queued', 0, ?)",
+                    (task, reason, now, next_at),
                 )
                 return int(cur.lastrowid or 0)
 
@@ -154,14 +163,52 @@ class OfflineTaskQueue:
             row = conn.execute("SELECT COUNT(*) FROM offline_tasks WHERE status = 'queued'").fetchone()
             return int(row[0]) if row else 0
 
-    def list_pending(self, limit: int = 100) -> list[dict[str, Any]]:
+    def list_pending(self, limit: int = 100, ready_only: bool = False) -> list[dict[str, Any]]:
+        now = time.time()
+        with contextlib.closing(self._connect()) as conn:
+            if ready_only:
+                rows = conn.execute(
+                    """
+                    SELECT id, task, reason, created_at, status, attempts, next_attempt_at
+                    FROM offline_tasks
+                    WHERE status = 'queued' AND next_attempt_at <= ?
+                    ORDER BY id ASC
+                    LIMIT ?
+                    """,
+                    (now, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT id, task, reason, created_at, status, attempts, next_attempt_at
+                    FROM offline_tasks
+                    WHERE status = 'queued'
+                    ORDER BY id ASC
+                    LIMIT ?
+                    """,
+                    (limit,),
+                ).fetchall()
+            return [
+                {
+                    "id": r[0],
+                    "task": r[1],
+                    "reason": r[2],
+                    "created_at": r[3],
+                    "status": r[4],
+                    "attempts": r[5],
+                    "next_attempt_at": r[6],
+                }
+                for r in rows
+            ]
+
+    def list_dead_letter(self, limit: int = 100) -> list[dict[str, Any]]:
         with contextlib.closing(self._connect()) as conn:
             rows = conn.execute(
                 """
-                SELECT id, task, reason, created_at, status, attempts
+                SELECT id, task, reason, created_at, status, attempts, next_attempt_at
                 FROM offline_tasks
-                WHERE status = 'queued'
-                ORDER BY id ASC
+                WHERE status = 'dead_letter'
+                ORDER BY id DESC
                 LIMIT ?
                 """,
                 (limit,),
@@ -174,24 +221,36 @@ class OfflineTaskQueue:
                     "created_at": r[3],
                     "status": r[4],
                     "attempts": r[5],
+                    "next_attempt_at": r[6],
                 }
                 for r in rows
             ]
+
+    def requeue_dead_letter(self, task_id: int) -> bool:
+        with contextlib.closing(self._connect()) as conn:
+            with conn:
+                cur = conn.execute(
+                    "UPDATE offline_tasks SET status = 'queued', attempts = 0, next_attempt_at = ? WHERE id = ? AND status = 'dead_letter'",
+                    (time.time(), task_id),
+                )
+                return cur.rowcount > 0
 
     def mark_flushed(self, task_id: int) -> None:
         with contextlib.closing(self._connect()) as conn:
             with conn:
                 conn.execute("UPDATE offline_tasks SET status = 'flushed' WHERE id = ?", (task_id,))
 
-    def record_attempt(self, task_id: int, error_reason: str, max_attempts: int = 3) -> str:
+    def record_attempt(self, task_id: int, error_reason: str, max_attempts: int = 3, backoff_seconds: Optional[float] = None) -> str:
         with contextlib.closing(self._connect()) as conn:
             with conn:
                 row = conn.execute("SELECT attempts FROM offline_tasks WHERE id = ?", (task_id,)).fetchone()
                 next_attempts = (int(row[0]) if row else 0) + 1
                 next_status = "dead_letter" if next_attempts >= max(1, max_attempts) else "queued"
+                delay = (2.0 ** min(next_attempts, 5)) if backoff_seconds is None else max(0.0, float(backoff_seconds))
+                next_at = time.time() + delay
                 conn.execute(
-                    "UPDATE offline_tasks SET attempts = ?, reason = ?, status = ? WHERE id = ?",
-                    (next_attempts, error_reason[:400], next_status, task_id),
+                    "UPDATE offline_tasks SET attempts = ?, reason = ?, status = ?, next_attempt_at = ? WHERE id = ?",
+                    (next_attempts, error_reason[:400], next_status, next_at, task_id),
                 )
                 return next_status
 
@@ -417,6 +476,10 @@ class HydraRouter:
         self.last_routed_via: Optional[str] = None
         self._freellmapi_probe_cache: Optional[dict[str, Any]] = None
         self._freellmapi_probe_ts: float = 0.0
+        self.gateway_tokens_used: int = 0
+        self.gateway_cost_usd: float = 0.0
+        self._scope_budgets: dict[str, dict[str, Any]] = {}
+        self.skill_costs = SkillCostTracker()
 
     def _resolve_secret(self, cfg: ProviderConfig) -> str:
         if cfg.kind == "freellmapi":
@@ -617,9 +680,61 @@ class HydraRouter:
         st.ewma_latency_ms = latency_ms if st.ewma_latency_ms <= 0 else round(0.3 * latency_ms + 0.7 * st.ewma_latency_ms, 2)
         if remaining_reqs is not None:
             st.remaining_requests = remaining_reqs
+        self.gateway_tokens_used += max(0, int(tokens))
+        self.gateway_cost_usd = round(self.gateway_cost_usd + max(0.0, float(cost_usd)), 6)
         self.active_provider = provider_name
         self.active_tier = tier
         self.metrics.record_success(provider_name, latency_ms=latency_ms, tokens=tokens, cost_usd=cost_usd)
+
+    def register_budget_scope(
+        self,
+        scope_id: str,
+        max_tokens: int = 0,
+        max_usd: float = 0.0,
+    ) -> None:
+        if not scope_id:
+            return
+        self._scope_budgets[scope_id] = {
+            "max_tokens": max(0, int(max_tokens)),
+            "max_usd": max(0.0, float(max_usd)),
+            "tokens_used": 0,
+            "cost_usd": 0.0,
+        }
+
+    def get_scope_usage(self, scope_id: str) -> dict[str, Any]:
+        return dict(self._scope_budgets.get(scope_id, {"tokens_used": 0, "cost_usd": 0.0, "max_tokens": 0, "max_usd": 0.0}))
+
+    def _check_gateway_budget(self, scope_id: Optional[str], max_tokens_limit: Optional[int], max_usd_limit: Optional[float]) -> None:
+        if not scope_id:
+            return
+        rec = self._scope_budgets.setdefault(
+            scope_id,
+            {
+                "max_tokens": max(0, int(max_tokens_limit or 0)),
+                "max_usd": max(0.0, float(max_usd_limit or 0.0)),
+                "tokens_used": 0,
+                "cost_usd": 0.0,
+            },
+        )
+        if max_tokens_limit and not rec["max_tokens"]:
+            rec["max_tokens"] = int(max_tokens_limit)
+        if max_usd_limit and not rec["max_usd"]:
+            rec["max_usd"] = float(max_usd_limit)
+        if rec["max_tokens"] > 0 and rec["tokens_used"] >= rec["max_tokens"]:
+            raise GatewayBudgetExhaustedError(
+                f"Gateway token budget exhausted for scope '{scope_id}' ({rec['tokens_used']}/{rec['max_tokens']})."
+            )
+        if rec["max_usd"] > 0.0 and rec["cost_usd"] >= rec["max_usd"]:
+            raise GatewayBudgetExhaustedError(
+                f"Gateway USD budget exhausted for scope '{scope_id}' (${rec['cost_usd']:.4f}/${rec['max_usd']:.4f})."
+            )
+
+    def _record_scope_usage(self, scope_id: Optional[str], tokens: int, cost_usd: float) -> None:
+        if not scope_id or scope_id not in self._scope_budgets:
+            return
+        rec = self._scope_budgets[scope_id]
+        rec["tokens_used"] = int(rec["tokens_used"]) + max(0, int(tokens))
+        rec["cost_usd"] = round(float(rec["cost_usd"]) + max(0.0, float(cost_usd)), 6)
 
     def classify_failure(self, exc: Exception, status_code: Optional[int] = None) -> str:
         if isinstance(exc, TruncatedOutputError):
@@ -862,6 +977,9 @@ class HydraRouter:
                 return cfg.tier
         return "TIER_3"
 
+    def record_skill_usage(self, *, run_id: str, skill: str, tokens: int, cost_usd: float) -> None:
+        self.skill_costs.record(run_id=run_id, skill=skill, tokens=tokens, cost_usd=cost_usd)
+
     def get_metrics_summary(self) -> dict[str, Any]:
         summary = self.metrics.summary()
         for cfg in self.provider_configs:
@@ -873,6 +991,9 @@ class HydraRouter:
                 summary["providers"][cfg.name]["configured"] = self._is_configured(cfg)
         summary["active_provider"] = self.active_provider
         summary["active_tier"] = self.active_tier
+        summary["gateway_tokens_used"] = self.gateway_tokens_used
+        summary["gateway_cost_usd"] = self.gateway_cost_usd
+        summary["skill_costs"] = self.skill_costs.summary()
         return summary
 
     async def _call_gemini(
@@ -1203,7 +1324,11 @@ class HydraRouter:
         require_json_mode: bool = False,
         min_context_tokens: int = 0,
         require_tools: bool = False,
+        budget_scope_id: Optional[str] = None,
+        gateway_token_limit: Optional[int] = None,
+        gateway_usd_limit: Optional[float] = None,
     ) -> HydraCompletion:
+        self._check_gateway_budget(budget_scope_id, gateway_token_limit, gateway_usd_limit)
         errors: list[str] = []
         request_errors: list[RequestLevelError] = []
         provider_failures: list[str] = []
@@ -1342,6 +1467,7 @@ class HydraRouter:
                     tokens=tokens,
                     cost_usd=cost_est,
                 )
+                self._record_scope_usage(budget_scope_id, tokens, cost_est)
 
                 if on_telemetry:
                     if cfg.kind == "freellmapi" and routed_via:

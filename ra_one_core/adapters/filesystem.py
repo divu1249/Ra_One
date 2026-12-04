@@ -2,15 +2,16 @@ import asyncio
 import os
 import posixpath
 import re
-from typing import Any
+from typing import Any, Optional
 
 from mutation_engine import IMMUTABLE_BASENAMES, IMMUTABLE_KERNEL_FILES, _is_in_immutable_package
+from workspace_manager import WorkspaceManager, is_protected_hud_path
 
 from .base import HardwareAdapter
 
 
 class WorkdirFilesystemAdapter(HardwareAdapter):
-    """Confined filesystem adapter enforcing realpath workdir containment and kernel/secret protections."""
+    """Confined filesystem adapter enforcing realpath workdir containment, HUD lock, and undo journaling."""
 
     name = "filesystem"
 
@@ -19,11 +20,17 @@ class WorkdirFilesystemAdapter(HardwareAdapter):
         workdir: str = ".",
         max_read_bytes: int = 65536,
         max_write_bytes: int = 1_048_576,
+        workspace_manager: Optional[WorkspaceManager] = None,
     ) -> None:
         self.workdir = os.path.realpath(os.path.abspath(workdir))
         self.max_read_bytes = max(1, int(max_read_bytes))
         self.max_write_bytes = max(1, int(max_write_bytes))
         self.writes_disabled = False
+        self.workspace_manager = workspace_manager or WorkspaceManager(
+            config_path=os.path.join(self.workdir, "data", "workspaces.json"),
+            journal_path=os.path.join(self.workdir, "data", "undo_journal.jsonl"),
+            trash_dir=os.path.join(self.workdir, "data", "undo_snapshots"),
+        )
 
     def resolve_path(self, rel_path: str, write_mode: bool = False) -> tuple[bool, str, str]:
         raw = (rel_path or "").strip()
@@ -61,13 +68,14 @@ class WorkdirFilesystemAdapter(HardwareAdapter):
             or base_name.startswith(".env")
             or ".git" in rel_parts
             or ".raone_snapshots" in rel_parts
+            or ".raone_releases" in rel_parts
             or "data" in rel_parts
             or resolved_rel.endswith((".db", ".sqlite", ".sqlite3", ".key", ".pem", ".p12", ".pfx"))
         ):
             return False, "", f"Policy blocked access to protected path '{normed}'."
 
-        if write_mode and resolved_rel.startswith("server/"):
-            return False, "", f"Policy blocked write to '{normed}'."
+        if write_mode and (resolved_rel.startswith("server/") or is_protected_hud_path(resolved_rel)):
+            return False, "", f"Policy blocked write to protected HUD/server path '{normed}'."
 
         return True, target_real, ""
 
@@ -95,10 +103,12 @@ class WorkdirFilesystemAdapter(HardwareAdapter):
         ok, abs_path, err = self.resolve_path(rel_path, write_mode=True)
         if not ok:
             return False, "", err
+        journal_entry = self.workspace_manager.snapshot_before_write(abs_path, op="write")
         os.makedirs(os.path.dirname(abs_path), exist_ok=True)
         with open(abs_path, "w", encoding="utf-8") as handle:
             handle.write(content)
-        return True, f"Wrote {len(content)} bytes to {rel_path}", ""
+        self.workspace_manager.commit_journal_entry(journal_entry, target_path_after=abs_path)
+        return True, f"Wrote {len(content)} bytes to {rel_path} (undo_id={journal_entry['id']})", ""
 
     async def write_text_async(self, rel_path: str, content: str) -> tuple[bool, str, str]:
         return await asyncio.to_thread(self.write_text, rel_path, content)

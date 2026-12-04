@@ -10,8 +10,12 @@ import time
 from http import HTTPStatus
 from typing import Any, Optional
 
+from env_manager import load_environment
+from redaction import install_log_redaction
 from sandbox import SubprocessSandboxBackend
 
+load_environment()
+install_log_redaction()
 
 logger = logging.getLogger("ra_one.sandbox_runner")
 

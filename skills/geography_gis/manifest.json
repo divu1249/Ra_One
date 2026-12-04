@@ -1,0 +1,11 @@
+{
+  "name": "geography_gis",
+  "domain": "geospatial_analysis",
+  "version": "1.0.0",
+  "description": "GeoJSON validation, bounding box calculation, geometry inventory, and great-circle Haversine distance computation.",
+  "allowed_capabilities": ["media_inspect", "python_sandbox", "workspace_read"],
+  "verifiers": ["geojson_bbox_check", "haversine_precision_check"],
+  "tags": ["gis", "geojson", "geo", "map", "coordinates", "bbox", "haversine", "latitude", "longitude", "spatial"],
+  "requires_confirmation": false,
+  "supports_dry_run": true
+}

@@ -10,7 +10,7 @@
     "dev": "tsx server.ts",
     "build": "npm run build --workspace=ra_one_terminal",
     "lint": "npm run lint --workspace=ra_one_terminal",
-    "start": "NODE_ENV=production node server.ts"
+    "start": "NODE_ENV=production tsx server.ts"
   },
   "dependencies": {
     "@google/genai": "^3.6.1",

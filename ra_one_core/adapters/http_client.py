@@ -44,12 +44,11 @@ class SafeHTTPAdapter(HardwareAdapter):
         if not clean_url:
             return False, "", "Empty URL rejected."
 
-        if allowed_domains and not _domain_matches(clean_url, allowed_domains):
-            return (
-                False,
-                "",
-                f"Egress allowlist denied '{clean_url}' (allowed: {list(allowed_domains)}).",
-            )
+        from egress import check_egress_policy
+
+        egress_ok, egress_msg = check_egress_policy(clean_url, allowed_domains=allowed_domains or None)
+        if not egress_ok:
+            return False, "", egress_msg
 
         allowed, reason, pinned_ips = await validate_public_url_async(clean_url, resolve_dns=True)
         if not allowed or not pinned_ips:

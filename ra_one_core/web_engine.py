@@ -357,14 +357,10 @@ class WebIntelligenceEngine:
         self._robots_cache: dict[str, tuple[float, Optional[RobotFileParser]]] = {}
 
     def _is_domain_allowlisted(self, raw_url: str) -> bool:
-        if not self.allowed_domains:
-            return True
-        host = (urlparse(raw_url).hostname or "").strip().rstrip(".").lower()
-        if not host:
-            return False
-        if host == "r.jina.ai":
-            return True
-        return any(host == d or host.endswith("." + d) for d in self.allowed_domains)
+        from egress import check_egress_policy
+
+        ok, _ = check_egress_policy(raw_url, allowed_domains=self.allowed_domains)
+        return ok
 
     def _next_headers(self) -> dict[str, str]:
         return {
@@ -498,8 +494,15 @@ class WebIntelligenceEngine:
         max_results: int = 5,
         on_telemetry: Optional[TelemetryFn] = None,
     ) -> list[SearchResult]:
+        from egress import check_egress_policy, domain_matches_allowlist
+
         clean_query = query.strip()
         if not clean_query:
+            return []
+        egress_ok, egress_msg = check_egress_policy(allowed_domains=self.allowed_domains, is_search=True)
+        if not egress_ok:
+            if on_telemetry:
+                await on_telemetry("telemetry", f"[WEB] {egress_msg}")
             return []
         if on_telemetry:
             await on_telemetry("telemetry", f"[WEB] Searching: {clean_query[:120]}")
@@ -576,6 +579,8 @@ class WebIntelligenceEngine:
 
         if on_telemetry:
             await on_telemetry("telemetry", f"[WEB] Search yielded {len(results)} public result(s).")
+        if self.allowed_domains:
+            results = [r for r in results if domain_matches_allowlist(r.url, self.allowed_domains)]
         return results[:max_results]
 
     async def scrape_url(
@@ -583,11 +588,13 @@ class WebIntelligenceEngine:
         url: str,
         on_telemetry: Optional[TelemetryFn] = None,
     ) -> ScrapeResult:
+        from egress import check_egress_policy
+
         clean_url = url.strip()
-        if not self._is_domain_allowlisted(clean_url):
-            reason = f"Egress domain allowlist blocked URL: {clean_url}"
+        egress_ok, egress_reason = check_egress_policy(clean_url, allowed_domains=self.allowed_domains)
+        if not egress_ok:
             if on_telemetry:
-                await on_telemetry("telemetry", f"[WEB] {reason}")
+                await on_telemetry("telemetry", f"[WEB] {egress_reason}")
             return ScrapeResult(
                 ok=False,
                 url=clean_url,
@@ -596,8 +603,8 @@ class WebIntelligenceEngine:
                 links=[],
                 code_blocks=[],
                 tier_used="blocked",
-                wrapped_content=wrap_untrusted_web_data(clean_url, f"BLOCKED: {reason}"),
-                error=reason,
+                wrapped_content=wrap_untrusted_web_data(clean_url, f"BLOCKED: {egress_reason}"),
+                error=egress_reason,
             )
         allowed, reason, _ = await validate_public_url_async(clean_url, resolve_dns=True)
         if not allowed:

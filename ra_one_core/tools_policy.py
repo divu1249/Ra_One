@@ -1,11 +1,11 @@
-import asyncio
+import hashlib
 import json
 import os
 import posixpath
 import re
+import time
 from dataclasses import dataclass, field
 from typing import Any, Literal, Optional
-from urllib.parse import urlparse
 
 from adapters import (
     AdapterRegistry,
@@ -14,9 +14,26 @@ from adapters import (
     SerialUARTAdapter,
     WorkdirFilesystemAdapter,
 )
+from egress import check_egress_policy, parse_allowed_domains
 from hardware_watchdog import ActuatorController
 from mutation_engine import IMMUTABLE_BASENAMES, IMMUTABLE_KERNEL_FILES, _is_in_immutable_package
 from schemas import ErrorClass
+from workspace_manager import is_protected_hud_path
+
+
+def canonical_args_hash(args: dict[str, Any]) -> str:
+    """Compute canonical SHA-256 digest of tool arguments for per-call confirmation binding (D7)."""
+    cleaned = args or {}
+    payload = json.dumps(cleaned, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+@dataclass
+class ConfirmationGrant:
+    action: str
+    args_hash: str
+    expires_at: float
+    used: bool = False
 
 
 @dataclass(frozen=True)
@@ -45,10 +62,62 @@ class PolicyContext:
     allowed_domains: tuple[str, ...] = ()
     allowed_pins: tuple[int, ...] = ()
     allowed_serial_ports: tuple[str, ...] = ()
-    confirmed_actions: set[str] = field(default_factory=set)
+    confirmations: dict[tuple[str, str], ConfirmationGrant] = field(default_factory=dict)
     allow_live_mutations: bool = False
     allow_hardware: bool = False
     allow_workdir_write: bool = True
+    net_mode: Optional[str] = None
+
+    def confirm_call(
+        self,
+        action: str,
+        args: dict[str, Any],
+        ttl_seconds: Optional[float] = None,
+        now: Optional[float] = None,
+    ) -> str:
+        """Bind a single-use, expiring confirmation to (action, canonical_args_hash)."""
+        ttl = (
+            float(ttl_seconds)
+            if ttl_seconds is not None
+            else max(1.0, float(os.getenv("RA_ONE_CONFIRMATION_TTL_SECONDS", "300")))
+        )
+        cur = time.time() if now is None else float(now)
+        digest = canonical_args_hash(args)
+        self.confirmations[(action, digest)] = ConfirmationGrant(
+            action=action,
+            args_hash=digest,
+            expires_at=cur + ttl,
+            used=False,
+        )
+        return digest
+
+    def consume_confirmation(
+        self,
+        action: str,
+        args: dict[str, Any],
+        now: Optional[float] = None,
+    ) -> tuple[bool, str]:
+        """Verify and consume single-use confirmation bound to exact canonical args hash."""
+        cur = time.time() if now is None else float(now)
+        digest = canonical_args_hash(args)
+        grant = self.confirmations.get((action, digest))
+        if grant is None:
+            return (
+                False,
+                f"CONFIRMATION REQUIRED: Action '{action}' requires single-use confirmation bound to exact arguments (hash {digest[:12]}).",
+            )
+        if grant.used:
+            return (
+                False,
+                f"CONFIRMATION REPLAY DENIED: Single-use confirmation for '{action}' ({digest[:12]}) was already consumed.",
+            )
+        if cur > grant.expires_at:
+            return (
+                False,
+                f"CONFIRMATION EXPIRED: Confirmation for '{action}' ({digest[:12]}) has expired.",
+            )
+        grant.used = True
+        return True, ""
 
     @classmethod
     def from_env(
@@ -57,13 +126,10 @@ class PolicyContext:
         allowed_domains: Optional[list[str]] = None,
         allowed_pins: Optional[list[int]] = None,
         allowed_serial_ports: Optional[list[str]] = None,
-        confirmed_actions: Optional[set[str]] = None,
+        confirmed_calls: Optional[list[tuple[str, dict[str, Any]]]] = None,
+        net_mode: Optional[str] = None,
     ) -> "PolicyContext":
-        env_domains = [
-            d.strip().lower().lstrip(".")
-            for d in os.getenv("RA_ONE_ALLOWED_NET_DOMAINS", "").split(",")
-            if d.strip()
-        ]
+        env_domains = parse_allowed_domains()
         env_pins = []
         for raw_pin in os.getenv("RA_ONE_ALLOWED_PINS", "").split(","):
             raw_pin = raw_pin.strip()
@@ -74,15 +140,18 @@ class PolicyContext:
             for p in os.getenv("RA_ONE_ALLOWED_SERIAL_PORTS", "").split(",")
             if p.strip()
         ]
-        return cls(
+        ctx = cls(
             workdir=workdir,
-            allowed_domains=tuple(d.lower().lstrip(".") for d in (allowed_domains if allowed_domains is not None else env_domains)),
+            allowed_domains=parse_allowed_domains(allowed_domains) if allowed_domains is not None else env_domains,
             allowed_pins=tuple(allowed_pins if allowed_pins is not None else env_pins),
             allowed_serial_ports=tuple(allowed_serial_ports if allowed_serial_ports is not None else env_serial),
-            confirmed_actions=set(confirmed_actions or ()),
             allow_live_mutations=os.getenv("ALLOW_LIVE_MUTATIONS", "false").strip().lower() == "true",
             allow_hardware=os.getenv("RA_ONE_ALLOW_HARDWARE", "false").strip().lower() == "true",
+            net_mode=net_mode,
         )
+        for act, call_args in confirmed_calls or ():
+            ctx.confirm_call(act, call_args)
+        return ctx
 
 
 @dataclass
@@ -136,7 +205,7 @@ DEFAULT_TOOL_MANIFESTS: dict[str, ToolManifest] = {
     ),
     "http_get": ToolManifest(
         name="http_get",
-        description="Declared HTTP GET tool through SSRF guard and optional domain allowlist.",
+        description="Declared HTTP GET tool through SSRF guard and egress allowlist.",
         capabilities=("net:read",),
     ),
     "audit_code": ToolManifest(
@@ -151,7 +220,7 @@ DEFAULT_TOOL_MANIFESTS: dict[str, ToolManifest] = {
     ),
     "fs_write_workdir": ToolManifest(
         name="fs_write_workdir",
-        description="Write a file inside allowed Tier-A workspace paths.",
+        description="Write a file inside allowed Tier-A workspace paths with undo journaling.",
         capabilities=("fs:workdir",),
     ),
     "mutate_code": ToolManifest(
@@ -193,20 +262,6 @@ class ToolRegistry:
         return [m.to_dict() for m in self._manifests.values()]
 
 
-def _domain_matches_allowlist(url: str, allowed_domains: tuple[str, ...]) -> bool:
-    if not allowed_domains:
-        return True
-    parsed = urlparse(url.strip())
-    host = (parsed.hostname or "").strip().rstrip(".").lower()
-    if not host:
-        return False
-    for dom in allowed_domains:
-        clean_dom = dom.strip().lstrip(".").lower()
-        if host == clean_dom or host.endswith("." + clean_dom):
-            return True
-    return False
-
-
 def _is_safe_workdir_path(workdir: str, rel_path: str, write_mode: bool = False) -> tuple[bool, str, str]:
     raw = (rel_path or "").strip()
     if not raw or "\x00" in raw:
@@ -231,20 +286,22 @@ def _is_safe_workdir_path(workdir: str, rel_path: str, write_mode: bool = False)
 
     resolved_rel = os.path.relpath(target_real, base_real).replace("\\", "/").lower()
     base_name = posixpath.basename(resolved_rel)
+    rel_parts = resolved_rel.split("/")
     if (
         resolved_rel in IMMUTABLE_KERNEL_FILES
         or base_name in IMMUTABLE_BASENAMES
         or _is_in_immutable_package(resolved_rel)
         or base_name.startswith(".env")
-        or ".git" in resolved_rel.split("/")
-        or ".raone_snapshots" in resolved_rel.split("/")
-        or "data" in resolved_rel.split("/")
-        or resolved_rel.endswith((".db", ".sqlite", ".key", ".pem"))
+        or ".git" in rel_parts
+        or ".raone_snapshots" in rel_parts
+        or ".raone_releases" in rel_parts
+        or "data" in rel_parts
+        or resolved_rel.endswith((".db", ".sqlite", ".sqlite3", ".key", ".pem", ".p12", ".pfx"))
     ):
         return False, "", f"Policy blocked access to protected path '{normed}'."
 
-    if write_mode and resolved_rel.startswith("server/"):
-        return False, "", f"Policy blocked write to '{normed}'."
+    if write_mode and (resolved_rel.startswith("server/") or is_protected_hud_path(resolved_rel)):
+        return False, "", f"Policy blocked write to protected HUD/server path '{normed}'."
 
     return True, target_real, ""
 
@@ -255,7 +312,13 @@ class PolicyEngine:
     def __init__(self, registry: Optional[ToolRegistry] = None) -> None:
         self.registry = registry or ToolRegistry()
 
-    def authorize(self, action: str, args: dict[str, Any], context: PolicyContext) -> PolicyDecision:
+    def authorize(
+        self,
+        action: str,
+        args: dict[str, Any],
+        context: PolicyContext,
+        now: Optional[float] = None,
+    ) -> PolicyDecision:
         manifest = self.registry.get(action)
         if manifest is None:
             return PolicyDecision(
@@ -266,15 +329,7 @@ class PolicyEngine:
                 error_class="safety",
             )
 
-        if manifest.requires_confirmation and action not in context.confirmed_actions:
-            return PolicyDecision(
-                allowed=False,
-                reason=f"CONFIRMATION REQUIRED: Action '{action}' requires explicit human confirmation.",
-                capability=",".join(manifest.capabilities),
-                needs_human=True,
-                error_class="safety",
-            )
-
+        # Validate domain/parameter constraints BEFORE consuming a single-use confirmation
         if "net:read" in manifest.capabilities:
             target_url = str(args.get("url") or "").strip()
             if action in ("scrape_url", "http_get"):
@@ -286,14 +341,28 @@ class PolicyEngine:
                         needs_human=False,
                         error_class="request_level",
                     )
-                if context.allowed_domains and not _domain_matches_allowlist(target_url, context.allowed_domains):
-                    return PolicyDecision(
-                        allowed=False,
-                        reason=f"POLICY DENIED (egress allowlist): '{target_url}' is outside allowed domains {list(context.allowed_domains)}.",
-                        capability="net:read",
-                        needs_human=True,
-                        error_class="safety",
-                    )
+                egress_ok, egress_msg = check_egress_policy(
+                    target_url,
+                    allowed_domains=context.allowed_domains,
+                    net_mode=context.net_mode,
+                    is_search=False,
+                )
+            else:
+                # web_search & research_topic also pass unified egress gate (D6)
+                egress_ok, egress_msg = check_egress_policy(
+                    None,
+                    allowed_domains=context.allowed_domains,
+                    net_mode=context.net_mode,
+                    is_search=True,
+                )
+            if not egress_ok:
+                return PolicyDecision(
+                    allowed=False,
+                    reason=egress_msg,
+                    capability="net:read",
+                    needs_human=True,
+                    error_class="safety",
+                )
 
         if "fs:read_safe" in manifest.capabilities and action == "fs_read":
             target = str(args.get("target_file") or args.get("path") or "").strip()
@@ -359,6 +428,17 @@ class PolicyEngine:
                     allowed=False,
                     reason=f"POLICY DENIED: Serial port '{port}' is not explicitly allowlisted ({list(context.allowed_serial_ports)}).",
                     capability=f"serial:{port or 'unset'}",
+                    needs_human=True,
+                    error_class="safety",
+                )
+
+        if manifest.requires_confirmation:
+            ok_conf, conf_err = context.consume_confirmation(action, args, now=now)
+            if not ok_conf:
+                return PolicyDecision(
+                    allowed=False,
+                    reason=conf_err,
+                    capability=",".join(manifest.capabilities),
                     needs_human=True,
                     error_class="safety",
                 )

@@ -1,4 +1,49 @@
 services:
+  supervisor:
+    build:
+      context: ./ra_one_core
+    container_name: ra_one_supervisor
+    command:
+      [
+        "python",
+        "-m",
+        "supervisor.main",
+        "--ipc-only",
+        "--state-dir",
+        "/var/lib/raone/supervisor",
+        "--releases-root",
+        "/var/lib/raone/releases",
+        "--socket-path",
+        "/run/raone/supervisor.sock",
+      ]
+    user: "10002:10002"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=32m
+    volumes:
+      - ra_one_supervisor_state:/var/lib/raone/supervisor
+      - ra_one_releases:/var/lib/raone/releases
+      - ra_one_supervisor_ipc:/run/raone
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    pids_limit: 32
+    networks:
+      - sandbox_net
+    environment:
+      - RA_ONE_SUPERVISOR_REQUIRED=${RA_ONE_SUPERVISOR_REQUIRED:-true}
+      - RA_ONE_SUPERVISOR_SECRET=${RA_ONE_SUPERVISOR_SECRET:-}
+      - RA_ONE_WATCHDOG_SECRET=${RA_ONE_WATCHDOG_SECRET:-}
+      - RA_ONE_APPROVAL_SECRET=${RA_ONE_APPROVAL_SECRET:-}
+      - RA_ONE_SUPERVISOR_SOCKET=/run/raone/supervisor.sock
+      - HYDRA_DEADLINE_SECONDS=${HYDRA_DEADLINE_SECONDS:-45}
+      - SANDBOX_TIMEOUT_SECONDS=${SANDBOX_TIMEOUT_SECONDS:-10}
+      - RA_ONE_BUDGET_USD=${RA_ONE_BUDGET_USD:-0}
+      - RA_ONE_KILL_SENTINEL=/var/lib/raone/supervisor/KILL
+    restart: unless-stopped
+
   sandbox_runner:
     build:
       context: ./ra_one_core
@@ -38,6 +83,8 @@ services:
     depends_on:
       sandbox_runner:
         condition: service_healthy
+      supervisor:
+        condition: service_started
     env_file:
       - path: .env
         required: false
@@ -48,10 +95,11 @@ services:
       - /tmp:rw,noexec,nosuid,size=128m
     volumes:
       - ra_one_snapshots:/app/.raone_snapshots
-      - ra_one_releases:/app/.raone_releases
+      - ra_one_releases:/app/.raone_releases:ro
       - ra_one_data:/app/data
       - ra_one_learned_tools:/app/tools/learned
       - ra_one_strategies:/app/strategies
+      - ra_one_supervisor_ipc:/run/raone
     cap_drop:
       - ALL
     security_opt:
@@ -70,6 +118,7 @@ services:
       - RA_ONE_API_TOKEN=${RA_ONE_API_TOKEN:-}
       - RA_ONE_APPROVAL_SECRET=${RA_ONE_APPROVAL_SECRET:-}
       - RA_ONE_REQUIRE_PERSISTENT_APPROVAL_SECRET=${RA_ONE_REQUIRE_PERSISTENT_APPROVAL_SECRET:-false}
+      - RA_ONE_SUPERVISOR_SOCKET=/run/raone/supervisor.sock
       - RA_ONE_SANDBOX_BACKEND=${RA_ONE_SANDBOX_BACKEND:-remote}
       - RA_ONE_ALLOW_INSECURE_SUBPROCESS=${RA_ONE_ALLOW_INSECURE_SUBPROCESS:-false}
       - RA_ONE_SANDBOX_URL=${RA_ONE_SANDBOX_URL:-http://sandbox_runner:8090/execute}
@@ -113,9 +162,8 @@ services:
       - FREELLMAPI_MODEL_CRITIC=${FREELLMAPI_MODEL_CRITIC:-auto:smart}
       - FREELLMAPI_MODEL_FAST=${FREELLMAPI_MODEL_FAST:-auto:fast}
       - FREELLMAPI_PRIORITY=${FREELLMAPI_PRIORITY:-overflow}
-      - RA_ONE_SUPERVISOR_SECRET=${RA_ONE_SUPERVISOR_SECRET:-}
-      - RA_ONE_WATCHDOG_SECRET=${RA_ONE_WATCHDOG_SECRET:-}
       - RA_ONE_BUDGET_USD=${RA_ONE_BUDGET_USD:-0}
+      - RA_ONE_NET_MODE=${RA_ONE_NET_MODE:-strict}
       - RA_ONE_ALLOWED_NET_DOMAINS=${RA_ONE_ALLOWED_NET_DOMAINS:-}
       - RA_ONE_ALLOW_HARDWARE=${RA_ONE_ALLOW_HARDWARE:-false}
       - RA_ONE_ALLOWED_PINS=${RA_ONE_ALLOWED_PINS:-}
@@ -137,6 +185,8 @@ networks:
 volumes:
   ra_one_snapshots:
   ra_one_releases:
+  ra_one_supervisor_state:
+  ra_one_supervisor_ipc:
   ra_one_data:
   ra_one_learned_tools:
   ra_one_strategies:

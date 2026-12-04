@@ -6,7 +6,7 @@ import sys
 import time
 from typing import AsyncGenerator, Any, Optional, Union
 
-from dotenv import load_dotenv
+from env_manager import load_environment
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -19,6 +19,7 @@ from learning_engine import LearningEngine
 from memory_store import EpisodicMemoryStore
 from mutation_engine import LedgerCorruptError, MutationEngine
 from providers import OfflineQueueWorker
+from redaction import install_log_redaction
 from sandbox import get_sandbox_diagnostics
 from schemas import ChatRequest, HealthResponse
 from security import (
@@ -41,7 +42,8 @@ from web_engine import WebIntelligenceEngine
 logger = logging.getLogger("ra_one.main")
 
 
-load_dotenv()
+load_environment()
+install_log_redaction()
 
 START_TIME = time.time()
 
@@ -468,6 +470,12 @@ def create_app() -> FastAPI:
                         workdir=mutation_engine.base_dir,
                         allowed_domains=request.allow_net or None,
                         allowed_pins=request.allow_pins or None,
+                    )
+
+                    router.register_budget_scope(
+                        run_id,
+                        max_tokens=int(request.token_budget or 40000),
+                        max_usd=float(request.budget_usd or 0.0),
                     )
 
                     compiled_graph = build_agent_graph(

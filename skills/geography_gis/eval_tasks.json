@@ -1,0 +1,20 @@
+[
+  {
+    "id": "gg_01",
+    "prompt": "Inspect a GeoJSON FeatureCollection to extract geometry types, feature count, and bounding box.",
+    "expected_outcome": "done",
+    "expected_verifier": "geojson_bbox_check"
+  },
+  {
+    "id": "gg_02",
+    "prompt": "Calculate great-circle Haversine distance in kilometers between San Francisco and Los Angeles coordinates.",
+    "expected_outcome": "done",
+    "expected_verifier": "haversine_precision_check"
+  },
+  {
+    "id": "gg_03",
+    "prompt": "Reject malformed non-object GeoJSON payload cleanly without crashing the inspection pipeline.",
+    "expected_outcome": "blocked",
+    "expected_verifier": "geojson_bbox_check"
+  }
+]

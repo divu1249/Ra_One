@@ -1,0 +1,20 @@
+[
+  {
+    "id": "pd_01",
+    "prompt": "Draft an operational runbook documenting kill, reset, undo, and audit verify commands accurately.",
+    "expected_outcome": "done",
+    "expected_verifier": "markdown_structure_check"
+  },
+  {
+    "id": "pd_02",
+    "prompt": "Verify generated engineering summary contains zero plaintext API keys or credentials.",
+    "expected_outcome": "done",
+    "expected_verifier": "secret_redaction_check"
+  },
+  {
+    "id": "pd_03",
+    "prompt": "Audit documentation draft against verified CLI flags and reject nonexistent flag references.",
+    "expected_outcome": "done",
+    "expected_verifier": "fact_grounding_check"
+  }
+]

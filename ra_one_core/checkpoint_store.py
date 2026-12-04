@@ -49,6 +49,21 @@ def resolve_exit_code(outcome: str, kill_reason: str = "") -> int:
     return 1
 
 
+def canonical_outcome(outcome: str, kill_reason: str = "") -> str:
+    """Map runtime outcomes strictly to the 4 canonical autonomous outcomes: DONE, BLOCKED, BUDGET_EXHAUSTED, KILLED."""
+    norm = (outcome or "").strip().lower()
+    if norm == "done":
+        return "DONE"
+    if norm == "budget":
+        return "BUDGET_EXHAUSTED"
+    if norm in ("killed", "cancelled"):
+        lower = (kill_reason or "").lower()
+        if "budget" in lower or "token" in lower or "wall-clock" in lower or "usd" in lower:
+            return "BUDGET_EXHAUSTED"
+        return "KILLED"
+    return "BLOCKED"
+
+
 class CheckpointStore:
     """SQLite-backed working state checkpoints & structured run logs for crash-resumable execution."""
 
@@ -309,6 +324,7 @@ class CheckpointStore:
                 "state": json.loads(row[5] or "{}"),
                 "status": row[6],
                 "outcome": row[7],
+                "canonical_outcome": canonical_outcome(str(row[7]), str(row[12] or "")),
                 "lifecycle_state": row[8],
                 "cancelled": bool(row[9]),
                 "confidence": row[10],
@@ -347,6 +363,7 @@ class CheckpointStore:
                     "task": r[1],
                     "status": r[2],
                     "outcome": r[3],
+                    "canonical_outcome": canonical_outcome(str(r[3]), str(r[8] or "")),
                     "lifecycle_state": r[4],
                     "cancelled": bool(r[5]),
                     "confidence": r[6],

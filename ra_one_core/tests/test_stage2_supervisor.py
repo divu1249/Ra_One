@@ -139,7 +139,8 @@ class Stage2SupervisorTests(unittest.TestCase):
             self.assertEqual(res_reset["reason"], "signed_reset")
             self.assertFalse(os.path.exists(sup3.config.reset_cmd_path()))
 
-            # CLI entrypoint smoke test
+            # CLI entrypoint smoke test (requires secret when RA_ONE_SUPERVISOR_REQUIRED=true)
+            os.environ["RA_ONE_SUPERVISOR_SECRET"] = "cli-smoke-secret-32-bytes!"
             rc = supervisor_cli_main(
                 ["--state-dir", os.path.join(tdir, "s_cli"), "--max-restarts", "1", "--", sys.executable, "-c", "print('ok')"]
             )

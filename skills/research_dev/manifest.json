@@ -1,0 +1,11 @@
+{
+  "name": "research_dev",
+  "domain": "research_engineering",
+  "version": "1.0.0",
+  "description": "Grounded technical research, source-cited synthesis, hypothesis tracking, and SSRF-guarded web intelligence.",
+  "allowed_capabilities": ["web_search_guarded", "memory_read", "grounding_verify"],
+  "verifiers": ["citation_grounding", "ssrf_egress_policy", "quarantine_replay_gate"],
+  "tags": ["research", "citations", "literature", "docs", "web", "benchmark", "compare", "evidence"],
+  "requires_confirmation": false,
+  "supports_dry_run": true
+}

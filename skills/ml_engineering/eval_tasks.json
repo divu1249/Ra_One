@@ -1,0 +1,20 @@
+[
+  {
+    "id": "ml_01",
+    "prompt": "Probe system hardware and recommend an appropriate compute profile (lite/standard/performance/offline).",
+    "expected_outcome": "done",
+    "expected_verifier": "deterministic_seed_check"
+  },
+  {
+    "id": "ml_02",
+    "prompt": "Inspect a CSV training dataset and report exact column headers and sample row counts.",
+    "expected_outcome": "done",
+    "expected_verifier": "data_schema_check"
+  },
+  {
+    "id": "ml_03",
+    "prompt": "Execute a deterministic offline evaluation benchmark and record measured pass/fail counts.",
+    "expected_outcome": "done",
+    "expected_verifier": "eval_metric_check"
+  }
+]

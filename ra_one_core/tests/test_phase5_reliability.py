@@ -2,11 +2,15 @@ import asyncio
 import importlib.util
 import json
 import os
+import signal
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 import types
 import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from unittest.mock import patch
 
 CORE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -180,6 +184,129 @@ class Phase5ReliabilityTests(unittest.TestCase):
             self.assertEqual(final_state["confidence"], "high")
             self.assertEqual(final_state["iteration_count"], 2)
 
+    def test_real_subprocess_sigkill_and_cli_resume(self) -> None:
+        """D10: Spawn real CLI subprocess, SIGKILL it mid-run after checkpoint 1, then resume to completion."""
+        with tempfile.TemporaryDirectory() as tdir:
+            db_path = os.path.join(tdir, "sigkill_resume.db")
+            sup_dir = os.path.join(tdir, "sup")
+            acc_file = os.path.join(tdir, "acc.json")
+            with open(acc_file, "w", encoding="utf-8") as f:
+                json.dump(
+                    {"checks": [{"kind": "file_contains", "target": "out.txt", "expected": "SIGKILL_RESUMED_OK"}], "require_executable_check": True},
+                    f,
+                )
+
+            repo_root = os.path.abspath(os.path.join(CORE_DIR, ".."))
+            call_state = {"count": 0}
+            second_call_arrived = threading.Event()
+
+            class _LocalLLMHandler(BaseHTTPRequestHandler):
+                def log_message(self, _fmt, *_args):
+                    return None
+
+                def do_POST(self):
+                    length = int(self.headers.get("Content-Length", "0") or "0")
+                    _ = self.rfile.read(length)
+                    call_state["count"] += 1
+                    n = call_state["count"]
+                    if n == 1:
+                        content = (
+                            '```json\n{"thought":"attempt 1","plan":["write"],"action":"fs_write_workdir","target_file":"out.txt"}\n```\n'
+                            '```python\nWRONG_FIRST_ATTEMPT\n```'
+                        )
+                    elif n == 2:
+                        second_call_arrived.set()
+                        time.sleep(10.0)
+                        content = ""
+                    else:
+                        content = (
+                            '```json\n{"thought":"resumed fix","plan":["write"],"action":"fs_write_workdir","target_file":"out.txt"}\n```\n'
+                            '```python\nSIGKILL_RESUMED_OK\n```'
+                        )
+                    body = json.dumps({
+                        "choices": [{"message": {"content": content}, "finish_reason": "stop"}],
+                        "usage": {"total_tokens": 30},
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+            srv = HTTPServer(("127.0.0.1", 0), _LocalLLMHandler)
+            port = srv.server_address[1]
+            srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+            srv_thread.start()
+            try:
+                child_env = dict(os.environ)
+                for k in ("GEMINI_API_KEY", "GROQ_API_KEY", "DEEPSEEK_API_KEY", "OPENROUTER_API_KEY", "FREELLMAPI_ENABLED"):
+                    child_env.pop(k, None)
+                child_env["LOCAL_LLM_URL"] = f"http://127.0.0.1:{port}"
+                child_env["RA_ONE_SANDBOX_BACKEND"] = "subprocess"
+                child_env["RA_ONE_ALLOW_INSECURE_SUBPROCESS"] = "true"
+                child_env["RA_ONE_SUPERVISOR_SECRET"] = "d10-real-sigkill-secret-32b!"
+
+                tests_dir = os.path.dirname(os.path.abspath(__file__))
+                shim_prefix = (
+                    f"import sys; sys.path.insert(0, {CORE_DIR!r}); sys.path.insert(0, {tests_dir!r}); "
+                    "import test_phase4_hydra_loop, cli; "
+                )
+                proc = subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-c",
+                        shim_prefix
+                        + "raise SystemExit(cli.main(["
+                        f"'run', 'Write out.txt with SIGKILL_RESUMED_OK', "
+                        f"'--acceptance-file', {acc_file!r}, '--max-iter', '4', "
+                        f"'--db-path', {db_path!r}, '--supervisor-dir', {sup_dir!r}, "
+                        f"'--workdir', {tdir!r}, '--json']))",
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    env=child_env,
+                )
+                self.assertTrue(second_call_arrived.wait(timeout=10.0), "Child never reached iteration 2 before SIGKILL")
+                os.kill(proc.pid, signal.SIGKILL)
+                proc.wait(timeout=5.0)
+
+                ckpt = CheckpointStore(db_path=db_path)
+                runs = ckpt.list_runs(limit=5)
+                self.assertEqual(len(runs), 1)
+                run_id = runs[0]["run_id"]
+                loaded = ckpt.load_checkpoint(run_id)
+                self.assertIsNotNone(loaded)
+                assert loaded is not None
+                self.assertEqual(loaded["iteration_count"], 1)
+
+                resumed_proc = subprocess.run(
+                    [
+                        sys.executable,
+                        "-c",
+                        shim_prefix
+                        + "raise SystemExit(cli.main(["
+                        f"'run', '--resume', {run_id!r}, "
+                        f"'--db-path', {db_path!r}, '--supervisor-dir', {sup_dir!r}, "
+                        f"'--workdir', {tdir!r}, '--json']))",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=15.0,
+                    env=child_env,
+                )
+                self.assertEqual(resumed_proc.returncode, 0, resumed_proc.stderr + resumed_proc.stdout)
+                after = CheckpointStore(db_path=db_path).load_checkpoint(run_id)
+                self.assertIsNotNone(after)
+                assert after is not None
+                self.assertEqual(after["outcome"], "done")
+                self.assertEqual(after["iteration_count"], 2)
+                with open(os.path.join(tdir, "out.txt"), "r", encoding="utf-8") as f:
+                    self.assertEqual(f.read().strip(), "SIGKILL_RESUMED_OK")
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
     def test_hydra_fault_injection_capability_routing_and_mid_task_model_switch(self) -> None:
         os.environ["GEMINI_API_KEY"] = "gem-key"
         os.environ["GROQ_API_KEY"] = "groq-key"
@@ -323,6 +450,7 @@ class Phase5ReliabilityTests(unittest.TestCase):
 
     def test_cli_run_status_kill_and_exit_codes(self) -> None:
         os.environ["GEMINI_API_KEY"] = "gem-key"
+        os.environ["RA_ONE_SUPERVISOR_SECRET"] = "test-phase5-supervisor-secret-32b"
         with tempfile.TemporaryDirectory() as tdir:
             db_path = os.path.join(tdir, "cli.db")
             sup_dir = os.path.join(tdir, "sup")
@@ -437,7 +565,8 @@ class Phase5ReliabilityTests(unittest.TestCase):
             ctx_unconfirmed = PolicyContext(workdir=tdir, allow_hardware=True, allowed_pins=(17,))
             self.assertFalse(pol.authorize("gpio_write", {"pin": 17, "value": 1}, ctx_unconfirmed).allowed)
 
-            ctx_ok = PolicyContext(workdir=tdir, allow_hardware=True, allowed_pins=(17,), confirmed_actions={"gpio_write"})
+            ctx_ok = PolicyContext(workdir=tdir, allow_hardware=True, allowed_pins=(17,))
+            ctx_ok.confirm_call("gpio_write", {"pin": 17, "value": 1})
             self.assertTrue(pol.authorize("gpio_write", {"pin": 17, "value": 1}, ctx_ok).allowed)
             self.assertFalse(pol.authorize("gpio_write", {"pin": 22, "value": 1}, ctx_ok).allowed)
 

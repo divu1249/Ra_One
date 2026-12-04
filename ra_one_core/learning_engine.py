@@ -125,6 +125,10 @@ class KnowledgeStore:
         scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
         return [item[2] for item in scored[:top_k]]
 
+    @staticmethod
+    def _token_set(text: str) -> set[str]:
+        return set(re.findall(r"[a-z0-9_]{2,}", (text or "").lower()))
+
     def record_rule(
         self,
         task_domain: str,
@@ -136,16 +140,35 @@ class KnowledgeStore:
         verified_test_hash: Optional[str] = None,
     ) -> dict[str, Any]:
         self._ensure_loaded()
-        rule_id = int(self._data.get("next_rule_id", 1))
-        self._data["next_rule_id"] = rule_id + 1
         urls = (source_urls or [])[:5]
         # Web-derived rules start quarantined until verified by an executable test
         is_quarantined = bool(urls) if quarantined is None else bool(quarantined)
         if error_signature in ("verified_run", "resolved_self_heal", "learned_tool") and verified_test_hash:
             is_quarantined = False
+
+        # Semantic deduplication against existing rules in the same domain/signature
+        cand_tokens = self._token_set(f"{error_signature} {winning_strategy}")
+        for existing in self._data["rules"]:
+            if existing.get("task_domain") != task_domain[:120]:
+                continue
+            ex_tokens = self._token_set(
+                f"{existing.get('error_signature', '')} {existing.get('winning_strategy', '')}"
+            )
+            union = cand_tokens | ex_tokens
+            jaccard = (len(cand_tokens & ex_tokens) / float(len(union))) if union else 0.0
+            if jaccard >= 0.78:
+                existing["timestamp"] = time.time()
+                merged_urls = list(dict.fromkeys(list(existing.get("source_urls") or []) + urls))[:5]
+                existing["source_urls"] = merged_urls
+                self._persist()
+                return {**existing, "deduplicated": True}
+
+        rule_id = int(self._data.get("next_rule_id", 1))
+        self._data["next_rule_id"] = rule_id + 1
         prov_digest = provenance_hash or hashlib.sha256(
             f"{','.join(urls)}|{winning_strategy}".encode("utf-8", errors="replace")
         ).hexdigest()
+        now = time.time()
         rule = {
             "id": rule_id,
             "task_domain": task_domain[:120],
@@ -155,14 +178,78 @@ class KnowledgeStore:
             "provenance_hash": prov_digest,
             "status": "quarantined" if is_quarantined else "promoted",
             "verified_test_hash": verified_test_hash or "",
-            "fetched_at": time.time(),
-            "timestamp": time.time(),
+            "fetched_at": now,
+            "timestamp": now,
         }
         self._data["rules"].append(rule)
         if len(self._data["rules"]) > 200:
             self._data["rules"].pop(0)
         self._persist()
         return rule
+
+    def prune_expired(self, ttl_seconds: float = 86400.0 * 30.0, now_ts: Optional[float] = None) -> dict[str, int]:
+        """Decay/TTL pruning of expired documents and stale non-pinned rules."""
+        self._ensure_loaded()
+        now = float(now_ts if now_ts is not None else time.time())
+        cutoff = now - max(1.0, float(ttl_seconds))
+        orig_docs = len(self._data["documents"])
+        orig_rules = len(self._data["rules"])
+
+        self._data["documents"] = [
+            d for d in self._data["documents"]
+            if float(d.get("timestamp", d.get("fetched_at", now))) >= cutoff
+        ]
+        self._data["rules"] = [
+            r for r in self._data["rules"]
+            if r.get("pinned") or float(r.get("timestamp", r.get("fetched_at", now))) >= cutoff
+        ]
+        pruned_docs = orig_docs - len(self._data["documents"])
+        pruned_rules = orig_rules - len(self._data["rules"])
+        if pruned_docs or pruned_rules:
+            self._persist()
+        return {"pruned_documents": pruned_docs, "pruned_rules": pruned_rules}
+
+    def verify_replay_gate(
+        self,
+        rule_id: int,
+        replay_fn: Optional[Any] = None,
+        verify_code: Optional[str] = None,
+        sandbox_timeout: int = 10,
+    ) -> dict[str, Any]:
+        """Deterministic replay gate required before promoting quarantined knowledge rules."""
+        self._ensure_loaded()
+        target_rule = None
+        for r in self._data["rules"]:
+            if int(r.get("id", 0)) == int(rule_id):
+                target_rule = r
+                break
+        if target_rule is None:
+            return {"ok": False, "error": f"Rule #{rule_id} not found."}
+
+        if replay_fn is not None:
+            outcome = replay_fn(dict(target_rule))
+            passed = bool(outcome.get("passed")) if isinstance(outcome, dict) else bool(outcome)
+            if not passed:
+                return {"ok": False, "error": "Deterministic replay verification failed; rule stays quarantined."}
+
+        if verify_code is not None and verify_code.strip():
+            return self.promote_rule(
+                rule_id=rule_id,
+                verify_code=verify_code,
+                sandbox_timeout=sandbox_timeout,
+            )
+
+        if replay_fn is None:
+            return {"ok": False, "error": "Replay gate requires replay_fn or verify_code."}
+
+        digest = hashlib.sha256(
+            f"replay:{rule_id}:{target_rule.get('provenance_hash', '')}".encode("utf-8")
+        ).hexdigest()[:16]
+        res = self.promote_rule(rule_id=rule_id, verifier_passed=True, test_hash=digest)
+        if res.get("ok") and isinstance(res.get("rule"), dict):
+            res["rule"]["replay_verified_at"] = time.time()
+            self._persist()
+        return res
 
     def promote_rule(
         self,

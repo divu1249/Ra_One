@@ -1,0 +1,44 @@
+name: Ra.One 2.0 CI
+
+on:
+  push:
+    branches: ["main", "master"]
+  pull_request:
+    branches: ["main", "master"]
+
+jobs:
+  python-core:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r ra_one_core/requirements-dev.txt
+      - name: Bytecode compile check
+        run: python -m compileall -q raone.py ra_one_core
+      - name: Ruff lint
+        run: ruff check raone.py ra_one_core
+      - name: Bandit security scan
+        run: bandit -r ra_one_core -x ra_one_core/tests -ll
+      - name: Run Python test suite
+        run: pytest -q ra_one_core/tests
+
+  node-proxy-and-hud:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install Node dependencies
+        run: npm ci
+      - name: Run TypeScript and HUD tests
+        run: npx tsx --test ra_one_terminal/src/utils/streamState.test.mjs server/proxy.test.ts server/cognition.test.ts server/engines.test.ts
+      - name: Build & Lint HUD
+        run: |
+          npm run build
+          npm run lint

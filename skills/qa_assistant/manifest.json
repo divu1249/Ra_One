@@ -1,0 +1,11 @@
+{
+  "name": "qa_assistant",
+  "domain": "general_verification_qa",
+  "version": "1.0.0",
+  "description": "General-purpose technical Q&A, concise explanation, grounded workspace inspection, and verification-first troubleshooting.",
+  "allowed_capabilities": ["workspace_read", "memory_read", "python_sandbox", "grounding_verify"],
+  "verifiers": ["citation_grounding", "exit_code_check"],
+  "tags": ["qa", "question", "answer", "explain", "help", "troubleshoot", "status", "summary", "check"],
+  "requires_confirmation": false,
+  "supports_dry_run": true
+}

@@ -178,6 +178,14 @@ class AutonomousRuntime:
 
         from agent_graph import build_agent_graph
 
+        eff_tok = token_budget if token_budget is not None else self.config.token_budget
+        eff_usd = budget_usd if budget_usd is not None else self.config.budget_usd
+        self.router.register_budget_scope(
+            run_id,
+            max_tokens=int(eff_tok or 0),
+            max_usd=float(eff_usd or 0.0),
+        )
+
         def _cancel_check() -> bool:
             return self.checkpoint_store.is_cancelled(run_id)
 
@@ -268,10 +276,13 @@ class AutonomousRuntime:
             state=dict(final_state),
             lifecycle_state=lifecycle,
         )
+        from checkpoint_store import canonical_outcome
+
         return {
             "ok": outcome == "done",
             "run_id": run_id,
             "outcome": outcome,
+            "canonical_outcome": canonical_outcome(outcome, kill_reason),
             "lifecycle_state": lifecycle,
             "confidence": confidence,
             "exit_code": exit_code,

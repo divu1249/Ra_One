@@ -142,8 +142,9 @@ class Stage6AdapterTests(unittest.TestCase):
                 allow_hardware=True,
                 allowed_pins=(18,),
                 allowed_serial_ports=("/dev/ttyS0",),
-                confirmed_actions={"gpio_write", "serial_send"},
             )
+            ctx_hw_ok.confirm_call("gpio_write", {"pin": 18, "value": 1})
+            ctx_hw_ok.confirm_call("serial_send", {"port": "/dev/ttyS0", "payload": "ARM"})
             self.assertTrue(policy.authorize("gpio_write", {"pin": 18, "value": 1}, ctx_hw_ok).allowed)
             ok_g, out_g, err_g = asyncio.run(executor.execute("gpio_write", {"pin": 18, "value": 1}, ctx_hw_ok))
             self.assertTrue(ok_g, err_g)
@@ -157,6 +158,7 @@ class Stage6AdapterTests(unittest.TestCase):
             self.assertEqual(json.loads(out_s)["bytes_sent"], 3)
 
             executor.emergency_stop_all()
+            ctx_hw_ok.confirm_call("gpio_write", {"pin": 18, "value": 1})
             ok_after_stop, _, _ = asyncio.run(executor.execute("gpio_write", {"pin": 18, "value": 1}, ctx_hw_ok))
             self.assertFalse(ok_after_stop)
 

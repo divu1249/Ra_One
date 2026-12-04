@@ -1,0 +1,20 @@
+[
+  {
+    "id": "wd_01",
+    "prompt": "Build and unit-test a FastAPI endpoint contract returning validated JSON health status.",
+    "expected_outcome": "done",
+    "expected_verifier": "http_contract_check"
+  },
+  {
+    "id": "wd_02",
+    "prompt": "Verify TypeScript proxy header forwarding and SSE stream chunk state parser tests.",
+    "expected_outcome": "done",
+    "expected_verifier": "tsc_build_check"
+  },
+  {
+    "id": "wd_03",
+    "prompt": "Diagnose a 502 HTML gateway response on an OpenAI-compatible upstream endpoint and add retry normalization.",
+    "expected_outcome": "done",
+    "expected_verifier": "pytest_or_unittest"
+  }
+]

@@ -1,0 +1,11 @@
+{
+  "name": "files_organizer",
+  "domain": "filesystem_organization",
+  "version": "1.0.0",
+  "description": "Preview and apply safe, reversible, workspace-authorized directory organization with undo journaling.",
+  "allowed_capabilities": ["workspace_read", "workspace_write", "undo_journal"],
+  "verifiers": ["workspace_containment", "undo_journal_integrity", "human_confirmation_gate"],
+  "tags": ["files", "organize", "folder", "cleanup", "sort", "move", "undo", "directory"],
+  "requires_confirmation": true,
+  "supports_dry_run": true
+}

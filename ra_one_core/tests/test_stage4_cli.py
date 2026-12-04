@@ -124,6 +124,7 @@ class Stage4CliTests(unittest.TestCase):
             os.environ["RA_ONE_API_TOKEN"] = "token-123"
             os.environ["RA_ONE_SANDBOX_BACKEND"] = "subprocess"
             os.environ["RA_ONE_ALLOW_INSECURE_SUBPROCESS"] = "true"
+            os.environ["RA_ONE_SUPERVISOR_SECRET"] = "doctor-sup-secret-32-bytes!"
             os.environ["GEMINI_API_KEY"] = "gem-key"
             rc_ok, out_ok = self._run_cli_capture([
                 "doctor", "--db-path", db_path, "--supervisor-dir", sup_dir, "--strict", "--json"

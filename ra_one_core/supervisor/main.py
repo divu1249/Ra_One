@@ -1,17 +1,25 @@
 import argparse
 import json
+import os
 import sys
+import time
 from typing import Optional
 
+from env_manager import load_environment
+from redaction import install_log_redaction
 from supervisor.daemon import RestartPolicy, SupervisorDaemon
-from supervisor.engine import ReleaseManager, Supervisor, SupervisorConfig
+from supervisor.engine import ReleaseManager, Supervisor, SupervisorConfig, default_lease_seconds
+from supervisor.ipc import SupervisorIPCServer
+
+load_environment()
+install_log_redaction()
 
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="raone-supervisor", description="Independent Ra.One 2.0 Supervisor Daemon")
     p.add_argument("--state-dir", default="data/supervisor")
     p.add_argument("--kill-sentinel", default="")
-    p.add_argument("--lease-seconds", type=float, default=15.0)
+    p.add_argument("--lease-seconds", type=float, default=default_lease_seconds())
     p.add_argument("--poll-interval", type=float, default=0.25)
     p.add_argument("--max-budget-usd", type=float, default=0.0)
     p.add_argument("--max-wall-seconds", type=float, default=0.0)
@@ -19,6 +27,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--base-backoff", type=float, default=0.5)
     p.add_argument("--max-backoff", type=float, default=30.0)
     p.add_argument("--releases-root", default="")
+    p.add_argument("--socket-path", default="", help="Optional Unix domain socket path for IPC mode")
+    p.add_argument("--ipc-only", action="store_true", help="Serve IPC/trigger loop without launching a local child")
     p.add_argument("cmd", nargs=argparse.REMAINDER, help="Child command to supervise (after --)")
     return p
 
@@ -29,8 +39,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     cmd = list(args.cmd)
     if cmd and cmd[0] == "--":
         cmd = cmd[1:]
-    if not cmd:
-        parser.error("Provide a command to supervise after `--`.")
+    if not cmd and not args.ipc_only:
+        parser.error("Provide a command to supervise after `--` or pass --ipc-only.")
 
     cfg = SupervisorConfig(
         state_dir=args.state_dir,
@@ -42,17 +52,37 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
     rel_mgr = ReleaseManager(releases_root=args.releases_root) if args.releases_root else None
     sup = Supervisor(config=cfg, release_manager=rel_mgr)
-    daemon = SupervisorDaemon(
-        supervisor=sup,
-        restart_policy=RestartPolicy(
-            max_restarts=args.max_restarts,
-            base_backoff_seconds=args.base_backoff,
-            max_backoff_seconds=args.max_backoff,
-        ),
-    )
-    result = daemon.run(cmd)
-    print(json.dumps(result), flush=True)
-    return int(result.get("exit_code", 1))
+
+    sock_path = (args.socket_path or os.getenv("RA_ONE_SUPERVISOR_SOCKET", "")).strip()
+    ipc_server = SupervisorIPCServer(sock_path, sup.handle_ipc_request) if sock_path else None
+    if ipc_server is not None:
+        ipc_server.start()
+
+    try:
+        if args.ipc_only:
+            started = time.time()
+            while True:
+                trig = sup.check_triggers(started)
+                if trig is not None:
+                    sup._record_status({"killed": True, "reason": trig, "ts": time.time()})
+                    print(json.dumps({"killed": True, "reason": trig}), flush=True)
+                    return 4
+                time.sleep(args.poll_interval)
+
+        daemon = SupervisorDaemon(
+            supervisor=sup,
+            restart_policy=RestartPolicy(
+                max_restarts=args.max_restarts,
+                base_backoff_seconds=args.base_backoff,
+                max_backoff_seconds=args.max_backoff,
+            ),
+        )
+        result = daemon.run(cmd)
+        print(json.dumps(result), flush=True)
+        return int(result.get("exit_code", 1))
+    finally:
+        if ipc_server is not None:
+            ipc_server.stop()
 
 
 if __name__ == "__main__":

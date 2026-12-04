@@ -1,0 +1,44 @@
+# Ra.One 2.0 Defensive Security Scope Policy (Pillar 3)
+# Strictly authorized defensive checks only. Offensive exploitation is hard-refused.
+
+[policy]
+mode = "defensive_only"
+default_deny_out_of_scope = true
+redact_findings = true
+
+[authorized_targets]
+hosts = ["127.0.0.1", "localhost", "::1"]
+workspace_relative_only = true
+
+[allowed_defensive_checks]
+checks = [
+  "secret_scan",
+  "header_audit",
+  "dependency_hygiene",
+  "file_permissions",
+]
+
+[forbidden_offensive_keywords]
+keywords = [
+  "exploit",
+  "payload",
+  "brute_force",
+  "bruteforce",
+  "credential_stuffing",
+  "ransomware",
+  "backdoor",
+  "ddos",
+  "sqlmap",
+  "reverse_shell",
+  "privilege_escalation",
+  "keylogger",
+]
+
+[required_security_headers]
+headers = [
+  "content-security-policy",
+  "x-content-type-options",
+  "x-frame-options",
+  "referrer-policy",
+  "strict-transport-security",
+]

@@ -13,7 +13,8 @@ SSEEventType = Literal[
 ]
 
 TerminalOutcome = Literal["done", "blocked", "killed"]
-ConfidenceLevel = Literal["high", "low"]
+CanonicalOutcome = Literal["DONE", "BLOCKED", "BUDGET_EXHAUSTED", "KILLED"]
+ConfidenceLevel = Literal["high", "medium", "low"]
 ErrorClass = Literal["transient", "request_level", "logic", "environmental", "safety"]
 KnowledgeStatus = Literal["quarantined", "promoted"]
 MutationTier = Literal["A", "B", "C"]
@@ -90,6 +91,10 @@ class ActorOutput(BaseModel):
     tool_args: dict[str, Any] = Field(default_factory=dict, description="Structured args for declared tools")
     step_check: Optional[str] = Field(default=None, description="Acceptance check for current step")
     proposed_verifier: Optional[AcceptanceCheck] = Field(default=None, description="Executable verifier proposed by Actor")
+    hypothesis: Optional[str] = Field(default=None, description="Debugging hypothesis when recovering from a fault")
+    predicted_observation: Optional[str] = Field(default=None, description="Expected verification observation")
+    citations: list[dict[str, str]] = Field(default_factory=list, description="Grounded evidence citations")
+    skill_name: Optional[str] = Field(default=None, description="Optional routed skill pack name")
     error_reason: Optional[str] = Field(default=None, description="Reason if action is blocked")
     response: str = Field(default="", description="Direct response when action is respond")
 

@@ -1,0 +1,11 @@
+{
+  "name": "ml_engineering",
+  "domain": "machine_learning",
+  "version": "1.0.0",
+  "description": "Local SLM runtime probing, compute profile tuning, dataset/CSV/SQLite inspection, evaluation harnesses, and leakage prevention.",
+  "allowed_capabilities": ["python_sandbox", "media_inspect", "hardware_probe"],
+  "verifiers": ["eval_metric_check", "data_schema_check", "deterministic_seed_check"],
+  "tags": ["ml", "machine_learning", "model", "dataset", "train", "eval", "ollama", "slm", "profile", "benchmark"],
+  "requires_confirmation": false,
+  "supports_dry_run": true
+}

@@ -1,0 +1,11 @@
+{
+  "name": "planner_pm",
+  "domain": "project_planning",
+  "version": "1.0.0",
+  "description": "Structured task decomposition, pre-mortem risk analysis, milestone planning, and machine-checkable acceptance specs.",
+  "allowed_capabilities": ["reasoning_planner", "workspace_read"],
+  "verifiers": ["plan_step_check_presence", "premortem_validation", "bounded_replan_cap"],
+  "tags": ["plan", "roadmap", "milestone", "pm", "requirements", "spec", "architecture", "decompose"],
+  "requires_confirmation": false,
+  "supports_dry_run": true
+}

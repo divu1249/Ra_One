@@ -13,7 +13,7 @@ if CORE_DIR not in sys.path:
     sys.path.insert(0, CORE_DIR)
 
 # Provide lightweight pure-stdlib shims ONLY when optional runtime packages are absent in this test container
-if importlib.util.find_spec("httpx") is None and "httpx" not in sys.modules:
+if "httpx" not in sys.modules and importlib.util.find_spec("httpx") is None:
     httpx_stub = types.ModuleType("httpx")
 
     class _Headers(dict):
@@ -47,7 +47,7 @@ if importlib.util.find_spec("httpx") is None and "httpx" not in sys.modules:
 
     class _AsyncClient:
         def __init__(self, *args, **kwargs):
-            pass
+            self._timeout = kwargs.get("timeout", 10.0)
 
         async def __aenter__(self):
             return self
@@ -55,10 +55,38 @@ if importlib.util.find_spec("httpx") is None and "httpx" not in sys.modules:
         async def __aexit__(self, exc_type, exc, tb):
             return False
 
-        async def get(self, *args, **kwargs):
+        async def _urllib_req(self, method: str, url: str, headers=None, json=None):
+            import urllib.error
+            import urllib.request
+
+            t_val = getattr(self._timeout, "timeout", self._timeout)
+            timeout_s = float(t_val) if isinstance(t_val, (int, float)) else 10.0
+            req_headers = dict(headers or {})
+            data_bytes = None
+            if json is not None:
+                data_bytes = json_mod_dumps(json).encode("utf-8")
+                req_headers.setdefault("Content-Type", "application/json")
+
+            def _do():
+                req = urllib.request.Request(url, data=data_bytes, headers=req_headers, method=method)
+                try:
+                    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                        body = resp.read().decode("utf-8", errors="replace")
+                        return _Response(resp.status, text=body, headers=dict(resp.headers.items()))
+                except urllib.error.HTTPError as err:
+                    body = err.read().decode("utf-8", errors="replace")
+                    return _Response(err.code, text=body, headers=dict(err.headers.items()))
+
+            return await asyncio.to_thread(_do)
+
+        async def get(self, url, *args, **kwargs):
+            if str(url).startswith(("http://127.0.0.1", "http://localhost")):
+                return await self._urllib_req("GET", str(url), headers=kwargs.get("headers"))
             raise NotImplementedError
 
-        async def post(self, *args, **kwargs):
+        async def post(self, url, *args, **kwargs):
+            if str(url).startswith(("http://127.0.0.1", "http://localhost")):
+                return await self._urllib_req("POST", str(url), headers=kwargs.get("headers"), json=kwargs.get("json"))
             raise NotImplementedError
 
     httpx_stub.Headers = _Headers
@@ -68,7 +96,7 @@ if importlib.util.find_spec("httpx") is None and "httpx" not in sys.modules:
     httpx_stub.AsyncClient = _AsyncClient
     sys.modules["httpx"] = httpx_stub
 
-if importlib.util.find_spec("pydantic") is None and "pydantic" not in sys.modules:
+if "pydantic" not in sys.modules and importlib.util.find_spec("pydantic") is None:
     pydantic_stub = types.ModuleType("pydantic")
 
     class _ValidationError(ValueError):
@@ -167,7 +195,7 @@ if importlib.util.find_spec("pydantic") is None and "pydantic" not in sys.module
     pydantic_stub.model_validator = _model_validator
     sys.modules["pydantic"] = pydantic_stub
 
-if importlib.util.find_spec("langgraph") is None and "langgraph" not in sys.modules:
+if "langgraph" not in sys.modules and importlib.util.find_spec("langgraph") is None:
     lg_stub = types.ModuleType("langgraph")
     lg_graph_stub = types.ModuleType("langgraph.graph")
 

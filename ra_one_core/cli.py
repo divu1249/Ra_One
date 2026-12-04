@@ -7,13 +7,18 @@ import sys
 import time
 from typing import Any, Optional
 
-from checkpoint_store import CheckpointStore, OUTCOME_EXIT_CODES, resolve_exit_code
+from audit_log import AuditLogger
+from checkpoint_store import CheckpointStore, OUTCOME_EXIT_CODES, canonical_outcome, resolve_exit_code
+from env_manager import check_env_status, init_env_file, load_environment
+from redaction import install_log_redaction, redact_data
 from sandbox import get_sandbox_diagnostics
 from security import validate_startup_config
 from supervisor import (
     ReleaseManager,
     Supervisor,
     SupervisorConfig,
+    SupervisorIPCClient,
+    SupervisorSecurityError,
     write_heartbeat,
     write_signed_kill_command,
     write_signed_reset_command,
@@ -76,6 +81,7 @@ async def execute_task_once(
     jsonl: bool = True,
     router: Optional[Any] = None,
     memory: Optional[Any] = None,
+    token_budget: Optional[int] = None,
 ) -> dict[str, Any]:
     from agent_graph import build_agent_graph
     from hydra_router import HydraRouter, RequestLevelError
@@ -88,15 +94,28 @@ async def execute_task_once(
 
     ckpt = CheckpointStore(db_path=db_path)
     sup_cfg = SupervisorConfig(state_dir=supervisor_dir, max_budget_usd=budget_usd, max_wall_seconds=wall_seconds)
-    sup = Supervisor(config=sup_cfg)
+    ipc_client = SupervisorIPCClient()
+    sup = None if ipc_client.configured else Supervisor(config=sup_cfg)
     mut_engine = MutationEngine(base_dir=workdir)
     learn_engine = LearningEngine(mutation_engine=mut_engine)
+    parsed_confirmed_calls: list[tuple[str, dict[str, Any]]] = []
+    for raw_conf in confirm_actions or ():
+        s = str(raw_conf or "").strip()
+        if "=" in s:
+            act_name, raw_json = s.split("=", 1)
+            try:
+                parsed_args = json.loads(raw_json)
+                if isinstance(parsed_args, dict):
+                    parsed_confirmed_calls.append((act_name.strip(), parsed_args))
+            except json.JSONDecodeError:
+                pass
+
     pol_ctx = PolicyContext.from_env(
         workdir=workdir,
         allowed_domains=allow_net,
         allowed_pins=allow_pins,
         allowed_serial_ports=allow_serial,
-        confirmed_actions=set(confirm_actions or ()),
+        confirmed_calls=parsed_confirmed_calls,
     )
     allowed_dom_set = set(pol_ctx.allowed_domains) if pol_ctx.allowed_domains else None
     web = WebIntelligenceEngine(knowledge_store=learn_engine.knowledge, allowed_domains=allowed_dom_set)
@@ -116,9 +135,18 @@ async def execute_task_once(
             acceptance = AcceptanceSpec.model_validate(loaded["acceptance"])
     else:
         run_id = ckpt.new_run_id()
+        routed_skill_name: Optional[str] = None
+        try:
+            from skills_registry import SkillsRegistry
+
+            pack = SkillsRegistry().route_task(task)
+            routed_skill_name = pack.name if pack else None
+        except Exception:
+            routed_skill_name = None
         initial_state = {
             "run_id": run_id,
             "task": task,
+            "skill_name": routed_skill_name,
             "memory_context": [],
             "learned_rules": [],
             "web_context": "",
@@ -176,22 +204,57 @@ async def execute_task_once(
             initial_state=dict(initial_state),
         )
 
+    eff_token_budget = int(token_budget if token_budget is not None else os.getenv("RA_ONE_TOKEN_BUDGET", "40000"))
+    rtr.register_budget_scope(run_id, max_tokens=eff_token_budget, max_usd=budget_usd)
+
     started_wall = time.time()
+    hb_seq = {"n": 0}
+    last_ipc_trigger: dict[str, Optional[str]] = {"reason": None}
+    hb_interval = min(
+        max(0.25, float(os.getenv("RA_ONE_HEARTBEAT_INTERVAL_SECONDS", "5") or "5")),
+        max(0.5, sup_cfg.lease_seconds / 3.0),
+    )
 
     async def emit(event_type: str, content: str) -> None:
         ckpt.append_log(run_id, event_type, content)
         _emit_jsonl(event_type, content, run_id, jsonl=jsonl)
 
     def _hb(st: dict[str, Any]) -> None:
+        hb_seq["n"] += 1
+        seq_val = max(hb_seq["n"], int(st.get("hb_seq", 0)))
+        hb_seq["n"] = seq_val
+        step_val = str(st.get("hb_step") or st.get("action") or "running")
+        cost_val = float(st.get("cost_usd", 0.0))
+        tok_val = int(st.get("tokens_used", 0))
+        if ipc_client.configured:
+            try:
+                resp = ipc_client.send_heartbeat(
+                    run_id=run_id,
+                    seq=seq_val,
+                    step=step_val,
+                    cost_usd=cost_val,
+                    tokens_used=tok_val,
+                )
+                if resp.get("killed") and resp.get("trigger"):
+                    last_ipc_trigger["reason"] = str(resp["trigger"])
+                return
+            except Exception:
+                pass
         write_heartbeat(
             state_dir=supervisor_dir,
             run_id=run_id,
-            cost_usd=float(st.get("cost_usd", 0.0)),
-            tokens_used=int(st.get("tokens_used", 0)),
+            cost_usd=cost_val,
+            tokens_used=tok_val,
+            seq=seq_val,
+            step=step_val,
         )
 
     def _kill_check() -> Optional[str]:
-        return sup.check_triggers(started_wall)
+        if last_ipc_trigger["reason"] is not None:
+            return last_ipc_trigger["reason"]
+        if sup is not None:
+            return sup.check_triggers(started_wall)
+        return None
 
     def _cancel_check() -> bool:
         return ckpt.is_cancelled(run_id)
@@ -207,14 +270,28 @@ async def execute_task_once(
         policy_context=pol_ctx,
         checkpoint_store=ckpt,
         run_id=run_id,
+        skill_name=initial_state.get("skill_name"),
         budget_usd=budget_usd,
+        token_budget_override=eff_token_budget,
         loop_deadline_override=wall_seconds,
         heartbeat_fn=_hb,
         kill_check_fn=_kill_check,
         cancel_check_fn=_cancel_check,
     )
 
+    hb_stop = asyncio.Event()
+
+    async def _bg_heartbeat() -> None:
+        while not hb_stop.is_set():
+            try:
+                await asyncio.wait_for(hb_stop.wait(), timeout=hb_interval)
+                break
+            except (asyncio.TimeoutError, TimeoutError):
+                _hb(initial_state)
+
+    bg_hb_task: Optional[asyncio.Task[None]] = None
     try:
+        bg_hb_task = asyncio.create_task(_bg_heartbeat())
         final_state = await compiled.ainvoke(initial_state)
         final_status = str(final_state.get("status", ""))
         lifecycle = str(final_state.get("lifecycle_state") or "")
@@ -249,6 +326,13 @@ async def execute_task_once(
         lifecycle = "FAILED"
         confidence = "low"
         kill_reason = err_text
+    finally:
+        hb_stop.set()
+        if bg_hb_task is not None:
+            try:
+                await bg_hb_task
+            except Exception:
+                pass
 
     exit_code = ckpt.finish_run(
         run_id=run_id,
@@ -261,6 +345,7 @@ async def execute_task_once(
     summary = {
         "run_id": run_id,
         "outcome": outcome,
+        "canonical_outcome": canonical_outcome(outcome, kill_reason),
         "lifecycle_state": lifecycle,
         "confidence": confidence,
         "exit_code": exit_code,
@@ -390,30 +475,123 @@ def build_parser() -> argparse.ArgumentParser:
     stop_p.add_argument("--db-path", default="data/ra_one_checkpoints.db")
     stop_p.add_argument("--json", action="store_true", dest="jsonl")
 
-    doc_p = sub.add_parser("doctor", help="Run configuration, security, sandbox, and provider readiness checks")
+    doc_p = sub.add_parser("doctor", help="Run configuration, security, sandbox, hardware profile, and provider readiness checks")
     doc_p.add_argument("--db-path", default="data/ra_one_checkpoints.db")
     doc_p.add_argument("--supervisor-dir", default="data/supervisor")
+    doc_p.add_argument("--workdir", default=".")
     doc_p.add_argument("--strict", action="store_true", help="Exit 6 if any config warning or zero providers")
     doc_p.add_argument("--json", action="store_true", dest="jsonl")
 
     ver_p = sub.add_parser("version", help="Show Ra.One CLI version")
     ver_p.add_argument("--json", action="store_true", dest="jsonl")
 
+    env_p = sub.add_parser("env", help="Initialize or inspect environment configuration without leaking secrets")
+    env_sub = env_p.add_subparsers(dest="env_command", required=True)
+    env_init_p = env_sub.add_parser("init", help="Create a mode-0600 .env template with empty placeholder values")
+    env_init_p.add_argument("--path", default="", help="Optional target env file path (defaults to repo .env)")
+    env_init_p.add_argument("--overwrite", action="store_true", help="Overwrite existing file if present")
+    env_init_p.add_argument("--json", action="store_true", dest="jsonl")
+
+    env_chk_p = env_sub.add_parser("check", help="Validate env completeness and format (exit 0/2/3; never prints secrets)")
+    env_chk_p.add_argument("--env-file", default="", help="Optional explicit env file path")
+    env_chk_p.add_argument("--json", action="store_true", dest="jsonl")
+
+    ws_p = sub.add_parser("workspace", help="Authorize or list agent-writable workspace directories")
+    ws_sub = ws_p.add_subparsers(dest="workspace_command", required=True)
+    ws_add_p = ws_sub.add_parser("add", help="Authorize a workspace directory")
+    ws_add_p.add_argument("path", help="Directory path to authorize")
+    ws_add_p.add_argument("--label", default="", help="Optional label")
+    ws_add_p.add_argument("--json", action="store_true", dest="jsonl")
+    ws_list_p = ws_sub.add_parser("list", help="List authorized workspaces")
+    ws_list_p.add_argument("--json", action="store_true", dest="jsonl")
+
+    undo_p = sub.add_parser("undo", help="Revert reversible file mutations recorded in undo journal")
+    undo_p.add_argument("--count", type=int, default=1, help="Number of recent mutations to undo")
+    undo_p.add_argument("--entry-id", default="", help="Specific journal entry ID to undo")
+    undo_p.add_argument("--workdir", default=".")
+    undo_p.add_argument("--json", action="store_true", dest="jsonl")
+
+    audit_p = sub.add_parser("audit", help="Verify hash-chained audit log integrity or summarize events")
+    audit_sub = audit_p.add_subparsers(dest="audit_command", required=True)
+    audit_v = audit_sub.add_parser("verify", help="Verify SHA-256 hash chain on audit_log.jsonl")
+    audit_v.add_argument("--path", default="data/audit_log.jsonl")
+    audit_v.add_argument("--json", action="store_true", dest="jsonl")
+    audit_s = audit_sub.add_parser("summary", help="Summarize recent audit log events, providers, and costs")
+    audit_s.add_argument("--path", default="data/audit_log.jsonl")
+    audit_s.add_argument("--limit", type=int, default=500)
+    audit_s.add_argument("--json", action="store_true", dest="jsonl")
+
+    skills_p = sub.add_parser("skills", help="List, route, or evaluate modular domain skill packs")
+    skills_sub = skills_p.add_subparsers(dest="skills_command", required=True)
+    skills_list_p = skills_sub.add_parser("list", help="List and validate installed skill packs")
+    skills_list_p.add_argument("--skills-root", default="")
+    skills_list_p.add_argument("--json", action="store_true", dest="jsonl")
+    skills_eval_p = skills_sub.add_parser("eval", help="Run pack evaluation suite across skill packs")
+    skills_eval_p.add_argument("--skill", default="")
+    skills_eval_p.add_argument("--skills-root", default="")
+    skills_eval_p.add_argument("--json", action="store_true", dest="jsonl")
+
+    org_p = sub.add_parser("organize", help="Preview or apply safe undo-journaled directory organization")
+    org_p.add_argument("target_dir", help="Directory to organize")
+    org_p.add_argument("--apply", action="store_true", help="Apply planned moves (default is dry-run preview)")
+    org_p.add_argument("--confirm-organize", action="store_true", help="Explicit confirmation required to apply moves")
+    org_p.add_argument("--workdir", default=".")
+    org_p.add_argument("--db-path", default="data/ra_one_checkpoints.db")
+    org_p.add_argument("--json", action="store_true", dest="jsonl")
+
+    op_p = sub.add_parser("operator", help="Start local headless operator REPL, one-shot command, or Unix socket daemon")
+    op_p.add_argument("--once", default="", help="Execute one operator command and exit")
+    op_p.add_argument("--socket", default="", help="Listen on Unix domain socket path")
+    op_p.add_argument("--workdir", default=".")
+    op_p.add_argument("--db-path", default="data/ra_one_checkpoints.db")
+    op_p.add_argument("--supervisor-dir", default="data/supervisor")
+    op_p.add_argument("--json", action="store_true", dest="jsonl")
+
+    media_p = sub.add_parser("media", help="Inspect multimodal/geospatial/tabular artifacts inside workspace")
+    media_sub = media_p.add_subparsers(dest="media_command", required=True)
+    media_ins = media_sub.add_parser("inspect", help="Inspect text, CSV, JSON, GeoJSON, SQLite, WAV, image, or PDF")
+    media_ins.add_argument("path", help="File path inside workdir")
+    media_ins.add_argument("--workdir", default=".")
+    media_ins.add_argument("--rows", type=int, default=5)
+    media_ins.add_argument("--json", action="store_true", dest="jsonl")
+
+    heal_p = sub.add_parser("heal", help="Inspect provider/audit health and apply bounded transient self-healing")
+    heal_p.add_argument("--force-clear", action="store_true", help="Force clear active provider cooldowns")
+    heal_p.add_argument("--workdir", default=".")
+    heal_p.add_argument("--db-path", default="data/ra_one_checkpoints.db")
+    heal_p.add_argument("--json", action="store_true", dest="jsonl")
+
+    sec_p = sub.add_parser("security-scan", help="Run authorized defensive workspace security hygiene audit")
+    sec_p.add_argument("--path", default=".", help="Workspace directory to scan")
+    sec_p.add_argument("--check-request", default="", help="Optional request text to screen against defensive policy")
+    sec_p.add_argument("--target-host", default="", help="Optional target host/URL to verify against security_scope.toml")
+    sec_p.add_argument("--db-path", default="data/ra_one_checkpoints.db")
+    sec_p.add_argument("--json", action="store_true", dest="jsonl")
+
     return parser
 
 
 def _print_output(payload: dict[str, Any], jsonl: bool) -> None:
-    print(json.dumps(payload, indent=None if jsonl else 2), flush=True)
+    safe_payload = redact_data(payload)
+    print(json.dumps(safe_payload, indent=None if jsonl else 2), flush=True)
 
 
-def run_doctor(db_path: str = "data/ra_one_checkpoints.db", supervisor_dir: str = "data/supervisor") -> dict[str, Any]:
+def run_doctor(
+    db_path: str = "data/ra_one_checkpoints.db",
+    supervisor_dir: str = "data/supervisor",
+    workdir: str = ".",
+) -> dict[str, Any]:
     from hydra_router import HydraRouter
+    from profiles import get_active_profile, probe_hardware, profile_to_dict, recommend_profile
 
     warnings = validate_startup_config()
     sandbox_diag = get_sandbox_diagnostics()
     router = HydraRouter()
     provider_statuses = [p.model_dump() for p in router.get_provider_statuses()]
     configured_providers = [p["name"] for p in provider_statuses if p.get("configured")]
+    hw = probe_hardware(workdir=workdir, probe_local_ollama=False)
+    rec_profile = recommend_profile(hw)
+    active_profile = get_active_profile(hw)
 
     db_ok = True
     db_err = ""
@@ -424,11 +602,16 @@ def run_doctor(db_path: str = "data/ra_one_checkpoints.db", supervisor_dir: str 
         db_ok = False
         db_err = str(exc)
 
-    sup = Supervisor(config=SupervisorConfig(state_dir=supervisor_dir))
+    sup = Supervisor(config=SupervisorConfig(state_dir=supervisor_dir, require_secret=False))
     sup_status = sup.read_status()
     sup_secret_configured = bool(
         os.getenv("RA_ONE_SUPERVISOR_SECRET", "").strip() or os.getenv("RA_ONE_APPROVAL_SECRET", "").strip()
     )
+    sup_ipc_configured = SupervisorIPCClient().configured
+    if os.getenv("RA_ONE_SUPERVISOR_REQUIRED", "true").strip().lower() == "true" and not (
+        sup_secret_configured or sup_ipc_configured
+    ):
+        warnings.append("RA_ONE_SUPERVISOR_REQUIRED=true requires RA_ONE_SUPERVISOR_SECRET or RA_ONE_SUPERVISOR_SOCKET.")
 
     if not configured_providers:
         warnings.append("No Tier 0/1 LLM providers are configured.")
@@ -439,10 +622,14 @@ def run_doctor(db_path: str = "data/ra_one_checkpoints.db", supervisor_dir: str 
         "version": RA_ONE_VERSION,
         "warnings": warnings,
         "sandbox": sandbox_diag,
+        "hardware": hw.to_dict(),
+        "recommended_profile": profile_to_dict(rec_profile),
+        "active_profile": profile_to_dict(active_profile),
         "database": {"ok": db_ok, "db_path": db_path, "error": db_err},
         "supervisor": {
             "state_dir": supervisor_dir,
             "persistent_secret_configured": sup_secret_configured,
+            "ipc_socket_configured": sup_ipc_configured,
             "sentinel_present": bool(sup_status.get("sentinel_present")),
         },
         "providers": {
@@ -453,6 +640,8 @@ def run_doctor(db_path: str = "data/ra_one_checkpoints.db", supervisor_dir: str 
 
 
 def main(argv: Optional[list[str]] = None) -> int:
+    load_environment()
+    install_log_redaction()
     parser = build_parser()
     args = parser.parse_args(argv)
 
@@ -498,11 +687,14 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     if args.command == "status":
         ckpt = CheckpointStore(db_path=args.db_path)
-        sup = Supervisor(config=SupervisorConfig(state_dir=args.supervisor_dir))
+        sup = Supervisor(config=SupervisorConfig(state_dir=args.supervisor_dir, require_secret=False))
+        audit_path = os.path.join(os.path.dirname(os.path.abspath(args.db_path)), "audit_log.jsonl")
+        audit_sum = AuditLogger(audit_path).summarize()
         payload: dict[str, Any] = {
             "supervisor": sup.read_status(),
             "run": ckpt.load_checkpoint(args.run_id) if args.run_id else None,
             "recent_runs": ckpt.list_runs(limit=10),
+            "audit_summary": audit_sum,
         }
         _print_output(payload, bool(args.jsonl))
         return 0
@@ -546,7 +738,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         CheckpointStore(db_path=args.db_path)
         EpisodicMemoryStore(sqlite_path=args.memory_db)
         KnowledgeStore(store_path=os.path.join(os.path.dirname(os.path.abspath(args.db_path)), "knowledge_store.json"))
-        Supervisor(config=SupervisorConfig(state_dir=args.supervisor_dir))
+        Supervisor(config=SupervisorConfig(state_dir=args.supervisor_dir, require_secret=False))
         _print_output({"ok": True, "directories": dirs, "db_path": args.db_path, "memory_db": args.memory_db}, bool(args.jsonl))
         return 0
 
@@ -591,7 +783,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 0 if found else 1
 
     if args.command == "doctor":
-        report = run_doctor(db_path=args.db_path, supervisor_dir=args.supervisor_dir)
+        report = run_doctor(db_path=args.db_path, supervisor_dir=args.supervisor_dir, workdir=args.workdir)
         _print_output(report, bool(args.jsonl))
         if args.strict and not report["healthy"]:
             return OUTCOME_EXIT_CODES["config_error"]
@@ -603,6 +795,156 @@ def main(argv: Optional[list[str]] = None) -> int:
             bool(args.jsonl),
         )
         return 0
+
+    if args.command == "env":
+        if args.env_command == "init":
+            res = init_env_file(target_path=args.path or None, overwrite=bool(args.overwrite))
+            _print_output(res, bool(args.jsonl))
+            return 0
+        if args.env_command == "check":
+            res = check_env_status(env_file=args.env_file or None)
+            _print_output(res, bool(args.jsonl))
+            return int(res.get("exit_code", 3))
+
+    if args.command == "workspace":
+        from workspace_manager import WorkspaceManager
+
+        wm = WorkspaceManager()
+        if args.workspace_command == "add":
+            res = wm.add_workspace(args.path, label=args.label)
+            _print_output(res, bool(args.jsonl))
+            return 0 if res.get("ok") else 1
+        if args.workspace_command == "list":
+            _print_output({"ok": True, "workspaces": wm.list_workspaces()}, bool(args.jsonl))
+            return 0
+
+    if args.command == "undo":
+        from workspace_manager import WorkspaceManager
+
+        wm = WorkspaceManager(
+            config_path=os.path.join(args.workdir, "data", "workspaces.json"),
+            journal_path=os.path.join(args.workdir, "data", "undo_journal.jsonl"),
+            trash_dir=os.path.join(args.workdir, "data", "undo_snapshots"),
+        )
+        res = wm.undo(count=args.count, entry_id=args.entry_id or None)
+        _print_output(res, bool(args.jsonl))
+        return 0 if res.get("ok") else 1
+
+    if args.command == "audit":
+        auditor = AuditLogger(args.path)
+        if args.audit_command == "verify":
+            res = auditor.verify_chain()
+            _print_output(res, bool(args.jsonl))
+            return 0 if res.get("ok") else 1
+        if args.audit_command == "summary":
+            res = auditor.summarize(limit=args.limit)
+            _print_output(res, bool(args.jsonl))
+            return 0 if res.get("chain_valid") else 1
+
+    if args.command == "skills":
+        from skills_registry import SkillsRegistry
+
+        reg = SkillsRegistry(skills_root=args.skills_root or None)
+        if args.skills_command == "list":
+            res = reg.validate_all()
+            _print_output(res, bool(args.jsonl))
+            return 0 if res.get("ok") else 1
+        if args.skills_command == "eval":
+            res = reg.evaluate_packs(skill_name=args.skill or None)
+            _print_output(res, bool(args.jsonl))
+            return 0 if res.get("ok") else 1
+
+    if args.command == "organize":
+        from skills_registry import FilesOrganizerEngine
+        from workspace_manager import WorkspaceManager
+
+        audit_path = os.path.join(os.path.dirname(os.path.abspath(args.db_path)), "audit_log.jsonl")
+        wm = WorkspaceManager(
+            config_path=os.path.join(args.workdir, "data", "workspaces.json"),
+            journal_path=os.path.join(args.workdir, "data", "undo_journal.jsonl"),
+            trash_dir=os.path.join(args.workdir, "data", "undo_snapshots"),
+        )
+        eng = FilesOrganizerEngine(workspace_manager=wm, audit_logger=AuditLogger(audit_path))
+        plan = eng.preview_plan(args.target_dir)
+        if not args.apply:
+            _print_output(plan, bool(args.jsonl))
+            return 0 if plan.get("ok") else 1
+        res = eng.apply_plan(plan, confirmed=bool(args.confirm_organize))
+        _print_output(res, bool(args.jsonl))
+        return 0 if res.get("ok") else 2
+
+    if args.command == "operator":
+        from operator_service import OperatorService
+
+        svc = OperatorService(workdir=args.workdir, db_path=args.db_path, supervisor_dir=args.supervisor_dir)
+        if args.once:
+            res = svc.handle_command(args.once)
+            _print_output(res, bool(args.jsonl))
+            return 0 if res.get("ok") else 1
+        if args.socket:
+            svc.serve_unix_socket(args.socket)
+            return 0
+        return svc.run_repl()
+
+    if args.command == "media":
+        from media import MediaEngine
+
+        eng = MediaEngine(workdir=args.workdir)
+        if args.media_command == "inspect":
+            try:
+                res = eng.inspect_file(args.path, preview_rows=args.rows)
+                _print_output(res, bool(args.jsonl))
+                return 0 if res.get("ok") else 1
+            except Exception as exc:
+                _print_output({"ok": False, "error": str(exc)}, bool(args.jsonl))
+                return 1
+
+    if args.command == "heal":
+        from hydra_router import HydraRouter
+        from mutation_engine import MutationEngine
+        from self_healing import SelfHealingEngine
+
+        audit_path = os.path.join(os.path.dirname(os.path.abspath(args.db_path)), "audit_log.jsonl")
+        router = HydraRouter()
+        eng = SelfHealingEngine(
+            router=router,
+            mutation_engine=MutationEngine(base_dir=args.workdir),
+            audit_logger=AuditLogger(audit_path),
+        )
+        sig = eng.inspect_health()
+        remed = eng.heal_transient_providers(force_clear_cooldowns=bool(args.force_clear))
+        _print_output(
+            {
+                "ok": True,
+                "health": {
+                    "error_rate": sig.error_rate,
+                    "avg_latency_ms": sig.avg_latency_ms,
+                    "degraded_providers": sig.degraded_providers,
+                    "auth_disabled_providers": sig.auth_disabled_providers,
+                    "cooling_providers": sig.cooling_providers,
+                    "audit_chain_valid": sig.audit_chain_valid,
+                    "remediations_recommended": sig.remediations_recommended,
+                },
+                "remediation": remed,
+            },
+            bool(args.jsonl),
+        )
+        return 0
+
+    if args.command == "security-scan":
+        from security_pack import SecurityDefensivePack
+
+        audit_path = os.path.join(os.path.dirname(os.path.abspath(args.db_path)), "audit_log.jsonl")
+        pack = SecurityDefensivePack(audit_logger=AuditLogger(audit_path))
+        res = pack.run_defensive_audit(
+            args.path,
+            request_text=args.check_request,
+            target_host=args.target_host or None,
+        )
+        _print_output(res, bool(args.jsonl))
+        if res.get("blocked"):
+            return 2
+        return 0 if res.get("ok") else 1
 
     return 1
 
