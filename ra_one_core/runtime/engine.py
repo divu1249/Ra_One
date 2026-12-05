@@ -2,7 +2,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Optional
 
-from checkpoint_store import CheckpointStore, resolve_exit_code
+from checkpoint_store import CheckpointStore
 from hydra_router import HydraRouter, RequestLevelError
 from learning_engine import LearningEngine
 from memory_store import EpisodicMemoryStore

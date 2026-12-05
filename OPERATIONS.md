@@ -60,16 +60,27 @@
   ```
 
 ## 4. Audit Verification, Healing & Security Hygiene
-- Verify tamper-evident SHA-256 audit chain and summarize spend/events:
+- Check exact release version synchronization:
   ```bash
-  python3 raone.py audit verify --path data/audit_log.jsonl --json
+  python3 raone.py --version
+  python3 raone.py version --json
+  ```
+- Verify tamper-evident SHA-256 audit chain + supervisor monotonic anchor (`audit_anchors.json`):
+  ```bash
+  python3 raone.py audit verify --path data/audit_log.jsonl --supervisor-dir data/supervisor --require-anchor --json
   python3 raone.py audit summary --path data/audit_log.jsonl --json
   ```
 - Clear expired/stale provider cooldowns cleanly:
   ```bash
   python3 raone.py heal --json
   ```
-- Run defensive workspace audit:
+- Run defensive workspace audit (use `--confirm-scan` when probing loopback host targets):
   ```bash
   python3 raone.py security-scan --path . --json
+  python3 raone.py security-scan --path . --target-host http://127.0.0.1:3000 --confirm-scan --json
+  ```
+- Run full repository verification gates (outputs structured `gate_results.json`):
+  ```bash
+  python3 scripts/run_gates.py
+  bash scripts/docker_smoke.sh   # on Docker-enabled host
   ```

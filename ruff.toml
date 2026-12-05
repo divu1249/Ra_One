@@ -1,0 +1,25 @@
+target-version = "py311"
+line-length = 140
+exclude = [
+    ".git",
+    "__pycache__",
+    "dist",
+    "node_modules",
+    ".raone_releases",
+    ".raone_snapshots",
+    ".raone_candidates",
+    "data",
+]
+
+[lint]
+select = ["E", "F", "B", "S", "W"]
+ignore = [
+    "E501",  # line length managed gradually without risky formatting churn
+    "S101",  # assert used cleanly in tests and verified python_assert checks
+    "S404",  # subprocess module explicitly isolated/scrubbed in sandbox & supervisor
+    "S603",  # subprocess calls in sandbox/supervisor avoid shell=True and use allowlists
+    "S607",  # partial executable names ("git", "python3") resolved via PATH cleanly
+]
+
+[lint.per-file-ignores]
+"ra_one_core/tests/*.py" = ["S105", "S106", "S108", "S110", "S112", "S311", "E402", "B017"]

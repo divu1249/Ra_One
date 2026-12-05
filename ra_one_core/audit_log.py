@@ -1,4 +1,5 @@
 import hashlib
+import hmac
 import json
 import os
 import threading
@@ -27,13 +28,55 @@ def _compute_entry_hash(prev_hash: str, body: dict[str, Any]) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
-class AuditLogger:
-    """Append-only tamper-evident SHA-256 hash-chained JSONL audit log with automatic secret redaction."""
+def _compute_entry_hmac(hmac_key: bytes, payload_without_sig: dict[str, Any]) -> str:
+    msg = _canonical_json(payload_without_sig).encode("utf-8")
+    return hmac.new(hmac_key, msg, hashlib.sha256).hexdigest()
 
-    def __init__(self, log_path: str = "data/audit_log.jsonl") -> None:
-        self.log_path = os.path.abspath(log_path)
+
+def _env_truthy(name: str, default: str = "false") -> bool:
+    return os.getenv(name, default).strip().lower() in ("1", "true", "yes", "on")
+
+
+class AuditLogger:
+    """Append-only tamper-evident SHA-256 hash-chained & optionally supervisor-anchored JSONL audit log."""
+
+    def __init__(
+        self,
+        log_path: str = "data/audit_log.jsonl",
+        *,
+        hmac_key: Optional[bytes] = None,
+        ipc_client: Optional[Any] = None,
+        require_anchor: Optional[bool] = None,
+    ) -> None:
+        self.log_path = os.path.realpath(os.path.abspath(log_path))
         self._lock_path = f"{self.log_path}.lock"
         self._thread_lock = threading.Lock()
+        self._hmac_key = hmac_key
+        self._ipc_client = ipc_client
+        self._require_anchor = (
+            _env_truthy("RA_ONE_AUDIT_REQUIRE_ANCHOR", "false")
+            if require_anchor is None
+            else bool(require_anchor)
+        )
+        self.last_anchor_error: str = ""
+
+    def _resolve_ipc_client(self, explicit_client: Optional[Any] = None) -> Optional[Any]:
+        if explicit_client is not None:
+            return explicit_client
+        if self._ipc_client is not None:
+            return self._ipc_client
+        # Never auto-IPC back to supervisor if this logger is the supervisor's own HMAC logger
+        if self._hmac_key is not None:
+            return None
+        sock_path = os.getenv("RA_ONE_SUPERVISOR_SOCKET", "").strip()
+        if not sock_path:
+            return None
+        try:
+            from supervisor.ipc import SupervisorIPCClient
+
+            return SupervisorIPCClient(socket_path=sock_path)
+        except Exception:
+            return None
 
     @contextmanager
     def _locked(self) -> Iterator[None]:
@@ -97,13 +140,42 @@ class AuditLogger:
             entry_hash = _compute_entry_hash(prev_hash, body)
             record = dict(body)
             record["entry_hash"] = entry_hash
+            if self._hmac_key is not None:
+                record["hmac_sig"] = _compute_entry_hmac(self._hmac_key, record)
 
             line = json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n"
             with open(self.log_path, "a", encoding="utf-8") as handle:
                 handle.write(line)
                 handle.flush()
                 os.fsync(handle.fileno())
-            return record
+
+        client = self._resolve_ipc_client()
+        if client is not None and getattr(client, "configured", False):
+            try:
+                anchor_resp = client.audit_anchor(self.log_path, int(record["seq"]), str(record["entry_hash"]))
+                if not anchor_resp.get("ok"):
+                    self.last_anchor_error = str(anchor_resp.get("error") or "Supervisor audit_anchor rejected entry.")
+                    if self._require_anchor:
+                        raise RuntimeError(self.last_anchor_error)
+                else:
+                    self.last_anchor_error = ""
+                    try:
+                        client.audit_append(
+                            event_type="agent_audit_mirror",
+                            actor=safe_actor,
+                            action=safe_action,
+                            details={"log_path": self.log_path, "seq": record["seq"], "entry_hash": record["entry_hash"]},
+                            outcome=safe_outcome,
+                            run_id=safe_run_id,
+                        )
+                    except Exception:
+                        pass
+            except Exception as exc:
+                self.last_anchor_error = str(exc)
+                if self._require_anchor:
+                    raise
+
+        return record
 
     def read_entries(self, limit: Optional[int] = None) -> list[dict[str, Any]]:
         if not os.path.exists(self.log_path):
@@ -119,13 +191,25 @@ class AuditLogger:
             return entries[-limit:]
         return entries
 
-    def verify_chain(self) -> dict[str, Any]:
+    def verify_chain(
+        self,
+        *,
+        hmac_key: Optional[bytes] = None,
+        ipc_client: Optional[Any] = None,
+        supervisor_state_dir: Optional[str] = None,
+        supervisor_secret: Optional[bytes] = None,
+        require_anchor: Optional[bool] = None,
+    ) -> dict[str, Any]:
+        must_require_anchor = self._require_anchor if require_anchor is None else bool(require_anchor)
+        effective_hmac_key = hmac_key if hmac_key is not None else self._hmac_key
+
         if not os.path.exists(self.log_path):
             return {
                 "ok": False,
                 "path": self.log_path,
                 "entries": 0,
                 "last_hash": GENESIS_HASH,
+                "anchor_verified": False,
                 "errors": [f"Audit log not found: {self.log_path}"],
                 "tampered_seq": None,
             }
@@ -135,6 +219,7 @@ class AuditLogger:
         count = 0
         errors: list[str] = []
         tampered_seq: Optional[int] = None
+        checkpoints: list[dict[str, Any]] = []
 
         with open(self.log_path, "r", encoding="utf-8", errors="replace") as handle:
             for lineno, raw_line in enumerate(handle, start=1):
@@ -164,22 +249,75 @@ class AuditLogger:
                     errors.append(f"Line {lineno} (seq {seq}): prev_hash mismatch")
                     break
 
-                body = {k: v for k, v in rec.items() if k != "entry_hash"}
+                body = {k: v for k, v in rec.items() if k not in ("entry_hash", "hmac_sig")}
                 recomputed = _compute_entry_hash(expected_prev, body)
                 if entry_hash != recomputed:
                     tampered_seq = expected_seq
                     errors.append(f"Line {lineno} (seq {seq}): entry_hash mismatch (tampering detected)")
                     break
 
+                if "hmac_sig" in rec:
+                    sig_val = str(rec.get("hmac_sig") or "")
+                    if effective_hmac_key is not None:
+                        unsigned = {k: v for k, v in rec.items() if k != "hmac_sig"}
+                        expected_sig = _compute_entry_hmac(effective_hmac_key, unsigned)
+                        if not hmac.compare_digest(sig_val, expected_sig):
+                            tampered_seq = expected_seq
+                            errors.append(f"Line {lineno} (seq {seq}): HMAC signature mismatch")
+                            break
+                    elif must_require_anchor:
+                        tampered_seq = expected_seq
+                        errors.append(f"Line {lineno} (seq {seq}): HMAC key unavailable while verification is required")
+                        break
+
+                checkpoints.append({"seq": int(seq), "entry_hash": str(entry_hash)})
                 count += 1
                 expected_seq += 1
                 expected_prev = str(entry_hash)
+
+        anchor_verified = False
+        if not errors:
+            sup_anchor_checked = False
+            client = self._resolve_ipc_client(ipc_client)
+            if client is not None and getattr(client, "configured", False):
+                resp = client.audit_verify(self.log_path, checkpoints, count, expected_prev)
+                if resp.get("reachable", True):
+                    sup_anchor_checked = True
+                    if not resp.get("ok"):
+                        errors.append(str(resp.get("error") or "Supervisor audit anchor verification failed."))
+                    else:
+                        anchor_verified = True
+                elif must_require_anchor:
+                    errors.append(str(resp.get("error") or "Supervisor IPC unreachable for required audit anchor check."))
+
+            if not sup_anchor_checked and supervisor_state_dir:
+                anchors_file = os.path.join(supervisor_state_dir, "audit_anchors.json")
+                if os.path.isfile(anchors_file) or must_require_anchor:
+                    from supervisor.engine import Supervisor, SupervisorConfig
+
+                    sup = Supervisor(
+                        config=SupervisorConfig(
+                            state_dir=supervisor_state_dir,
+                            supervisor_secret=supervisor_secret,
+                            require_secret=False if supervisor_secret is None else True,
+                        )
+                    )
+                    anc_res = sup.verify_agent_audit(self.log_path, checkpoints, count, expected_prev)
+                    sup_anchor_checked = True
+                    if not anc_res.get("ok"):
+                        errors.append(str(anc_res.get("error") or "Offline supervisor anchor verification failed."))
+                    else:
+                        anchor_verified = True
+
+            if must_require_anchor and not anchor_verified and not errors:
+                errors.append("Supervisor audit anchor is required but no anchor verification succeeded.")
 
         return {
             "ok": len(errors) == 0,
             "path": self.log_path,
             "entries": count,
             "last_hash": expected_prev,
+            "anchor_verified": anchor_verified,
             "errors": errors,
             "tampered_seq": tampered_seq,
         }

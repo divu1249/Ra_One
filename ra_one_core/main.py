@@ -2,7 +2,6 @@ import asyncio
 import json
 import logging
 import os
-import sys
 import time
 from typing import AsyncGenerator, Any, Optional, Union
 
@@ -35,8 +34,9 @@ from security import (
     validate_startup_config,
     verify_bearer_token,
 )
-from supervisor import Supervisor, SupervisorConfig
+from supervisor import SupervisorGuard, SupervisorIPCClient, resolve_supervisor_status
 from tools_policy import PolicyContext, PolicyEngine, ToolRegistry
+from version import __version__
 from web_engine import WebIntelligenceEngine
 
 logger = logging.getLogger("ra_one.main")
@@ -126,7 +126,7 @@ def create_app() -> FastAPI:
     rate_limiter = InMemoryRateLimiter(max_requests=rate_limit_requests, window_seconds=rate_limit_window)
     chat_limiter = ConcurrencyLimiter(max_concurrent=max_concurrent_chats)
 
-    application = FastAPI(title="Ra.One 2.0 Autonomous Core", version="2.0.0")
+    application = FastAPI(title="Ra.One 2.0 Autonomous Core", version=__version__)
 
     if allowed_origins:
         application.add_middleware(
@@ -145,7 +145,7 @@ def create_app() -> FastAPI:
     checkpoint_store = CheckpointStore()
     tool_registry = ToolRegistry()
     policy_engine = PolicyEngine(registry=tool_registry)
-    supervisor = Supervisor(config=SupervisorConfig())
+    supervisor_ipc = SupervisorIPCClient()
 
     config_warnings = validate_startup_config()
     for warning_msg in config_warnings:
@@ -158,7 +158,7 @@ def create_app() -> FastAPI:
     application.state.web_engine = web_engine
     application.state.checkpoint_store = checkpoint_store
     application.state.policy_engine = policy_engine
-    application.state.supervisor = supervisor
+    application.state.supervisor_ipc = supervisor_ipc
     application.state.rate_limiter = rate_limiter
     application.state.chat_limiter = chat_limiter
     application.state.config_warnings = config_warnings
@@ -216,6 +216,7 @@ def create_app() -> FastAPI:
 
         return HealthResponse(
             status=service_status,  # type: ignore[arg-type]
+            version=__version__,
             auth_required=True,
             active_tier=active_tier,  # type: ignore[arg-type]
             active_provider=router.active_provider,
@@ -326,7 +327,8 @@ def create_app() -> FastAPI:
 
     @application.get("/supervisor/status", dependencies=[Depends(require_auth)])
     async def get_supervisor_status():
-        return await asyncio.to_thread(supervisor.read_status)
+        code, payload = await asyncio.to_thread(resolve_supervisor_status, supervisor_ipc)
+        return JSONResponse(status_code=code, content=payload)
 
     @application.get("/providers/metrics", dependencies=[Depends(require_auth)])
     async def get_provider_metrics():
@@ -416,6 +418,29 @@ def create_app() -> FastAPI:
             return None
 
         async def _run_queued_task(task_text: str) -> dict[str, Any]:
+            q_run_id = checkpoint_store.new_run_id()
+            router.register_budget_scope(q_run_id, max_tokens=40000, max_usd=0.0)
+            q_guard = SupervisorGuard(ipc_client=supervisor_ipc)
+            q_pol_ctx = PolicyContext.from_env(workdir=mutation_engine.base_dir)
+            q_pol_ctx.supervisor_required = q_guard.required
+            q_pol_ctx.supervisor_check_fn = q_guard.is_reachable_or_in_grace
+            q_seq = {"n": 0}
+
+            def _q_hb(st: dict[str, Any]) -> None:
+                q_seq["n"] += 1
+                seq_val = max(q_seq["n"], int(st.get("hb_seq", 0)))
+                q_seq["n"] = seq_val
+                usage = router.get_scope_usage(q_run_id)
+                tok_val = max(int(st.get("tokens_used", 0)), int(usage.get("tokens_used", 0)))
+                cost_val = max(float(st.get("cost_usd", 0.0)), float(usage.get("cost_usd", 0.0)))
+                q_guard.send_heartbeat(
+                    run_id=q_run_id,
+                    seq=seq_val,
+                    step=str(st.get("hb_step") or st.get("action") or "queue_flush"),
+                    cost_usd=cost_val,
+                    tokens_used=tok_val,
+                )
+
             compiled_graph = build_agent_graph(
                 router=router,
                 memory=memory_store,
@@ -423,8 +448,13 @@ def create_app() -> FastAPI:
                 web_engine=web_engine,
                 mutation_engine=mutation_engine,
                 learning_engine=learning_engine,
+                policy_context=q_pol_ctx,
+                policy_engine=policy_engine,
+                run_id=q_run_id,
+                heartbeat_fn=_q_hb,
+                kill_check_fn=q_guard.check_kill_or_unreachable,
             )
-            initial_state = _make_initial_agent_state(task_text, max_iterations=5, target_file=None)
+            initial_state = _make_initial_agent_state(task_text, max_iterations=5, target_file=None, run_id=q_run_id)
             return await compiled_graph.ainvoke(initial_state)
 
         worker = OfflineQueueWorker(
@@ -466,17 +496,36 @@ def create_app() -> FastAPI:
                 try:
                     await emit("telemetry", f"[RECEIVED] {request.message} (run_id={run_id})")
 
+                    sup_guard = SupervisorGuard(ipc_client=supervisor_ipc)
                     pol_ctx = PolicyContext.from_env(
                         workdir=mutation_engine.base_dir,
                         allowed_domains=request.allow_net or None,
                         allowed_pins=request.allow_pins or None,
                     )
+                    pol_ctx.supervisor_required = sup_guard.required
+                    pol_ctx.supervisor_check_fn = sup_guard.is_reachable_or_in_grace
 
                     router.register_budget_scope(
                         run_id,
                         max_tokens=int(request.token_budget or 40000),
                         max_usd=float(request.budget_usd or 0.0),
                     )
+                    hb_seq = {"n": 0}
+
+                    def _chat_hb(st: dict[str, Any]) -> None:
+                        hb_seq["n"] += 1
+                        seq_val = max(hb_seq["n"], int(st.get("hb_seq", 0)))
+                        hb_seq["n"] = seq_val
+                        usage = router.get_scope_usage(run_id)
+                        tok_val = max(int(st.get("tokens_used", 0)), int(usage.get("tokens_used", 0)))
+                        cost_val = max(float(st.get("cost_usd", 0.0)), float(usage.get("cost_usd", 0.0)))
+                        sup_guard.send_heartbeat(
+                            run_id=run_id,
+                            seq=seq_val,
+                            step=str(st.get("hb_step") or st.get("action") or "running"),
+                            cost_usd=cost_val,
+                            tokens_used=tok_val,
+                        )
 
                     compiled_graph = build_agent_graph(
                         router=router,
@@ -493,6 +542,8 @@ def create_app() -> FastAPI:
                         budget_usd=request.budget_usd,
                         token_budget_override=request.token_budget,
                         loop_deadline_override=request.wall_clock_seconds,
+                        heartbeat_fn=_chat_hb,
+                        kill_check_fn=sup_guard.check_kill_or_unreachable,
                         cancel_check_fn=lambda: checkpoint_store.is_cancelled(run_id),
                     )
 

@@ -5,7 +5,7 @@ import posixpath
 import re
 import time
 from dataclasses import dataclass, field
-from typing import Any, Literal, Optional
+from typing import Any, Callable, Literal, Optional
 
 from adapters import (
     AdapterRegistry,
@@ -67,6 +67,9 @@ class PolicyContext:
     allow_hardware: bool = False
     allow_workdir_write: bool = True
     net_mode: Optional[str] = None
+    supervisor_required: bool = False
+    supervisor_reachable: bool = True
+    supervisor_check_fn: Optional[Callable[[], tuple[bool, str]]] = None
 
     def confirm_call(
         self,
@@ -245,7 +248,34 @@ DEFAULT_TOOL_MANIFESTS: dict[str, ToolManifest] = {
         capabilities=("serial:write",),
         requires_confirmation=True,
     ),
+    "promote_tier_b": ToolManifest(
+        name="promote_tier_b",
+        description="Stage and promote a Tier-B core mutation via external Supervisor IPC.",
+        capabilities=("mutate:tier_b",),
+        tier="B",
+        requires_confirmation=True,
+    ),
+    "security_scan": ToolManifest(
+        name="security_scan",
+        description="Run authorized defensive workspace security hygiene audit.",
+        capabilities=("security:defensive_scan",),
+        tier="C",
+        requires_confirmation=True,
+    ),
 }
+
+SUPERVISOR_GATED_ACTIONS: frozenset[str] = frozenset(
+    {
+        "fs_write_workdir",
+        "mutate_code",
+        "promote_tool",
+        "promote_tier_b",
+        "http_get",
+        "gpio_write",
+        "serial_send",
+        "security_scan",
+    }
+)
 
 
 class ToolRegistry:
@@ -328,6 +358,52 @@ class PolicyEngine:
                 needs_human=True,
                 error_class="safety",
             )
+
+        if context.supervisor_required and action in SUPERVISOR_GATED_ACTIONS:
+            if context.supervisor_check_fn is not None:
+                sup_ok, sup_err = context.supervisor_check_fn()
+            else:
+                sup_ok = bool(context.supervisor_reachable)
+                sup_err = "Supervisor IPC unreachable beyond grace period."
+            if not sup_ok:
+                return PolicyDecision(
+                    allowed=False,
+                    reason=f"SUPERVISOR FAIL-CLOSED: Action '{action}' blocked because external supervisor is unreachable ({sup_err}).",
+                    capability=",".join(manifest.capabilities),
+                    needs_human=True,
+                    error_class="safety",
+                )
+
+        if "mutate:tier_b" in manifest.capabilities and not context.allow_live_mutations:
+            return PolicyDecision(
+                allowed=False,
+                reason="POLICY DENIED: Tier-B promotion requires ALLOW_LIVE_MUTATIONS=true.",
+                capability="mutate:tier_b",
+                needs_human=True,
+                error_class="safety",
+            )
+
+        if "security:defensive_scan" in manifest.capabilities:
+            from security_pack import SecurityDefensivePack
+
+            pack = SecurityDefensivePack()
+            auth = pack.authorize_request(
+                request_text=str(args.get("request_text") or ""),
+                target_host_or_url=str(args.get("target_host") or "") or None,
+                checks=args.get("checks") if isinstance(args.get("checks"), list) else None,
+                target_dir=str(args.get("target_dir") or args.get("path") or "") or None,
+                workspace_root=context.workdir,
+                confirmed=True,
+                require_t3_confirmation=False,
+            )
+            if not auth.get("ok"):
+                return PolicyDecision(
+                    allowed=False,
+                    reason=str(auth.get("reason") or "Security scan rejected by scope policy."),
+                    capability="security:defensive_scan",
+                    needs_human=True,
+                    error_class="safety",
+                )
 
         # Validate domain/parameter constraints BEFORE consuming a single-use confirmation
         if "net:read" in manifest.capabilities:

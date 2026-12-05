@@ -98,11 +98,37 @@ class Phase1SecurityTests(unittest.TestCase):
         # PR_GET_DUMPABLE == 3
         self.assertEqual(int(libc.prctl(3, 0, 0, 0, 0)), 0)
 
+    def test_resolve_supervisor_status_fails_closed_without_supervisor_secret(self) -> None:
+        from supervisor import SupervisorIPCClient, resolve_supervisor_status
+
+        saved_sec = os.environ.pop("RA_ONE_SUPERVISOR_SECRET", None)
+        saved_app = os.environ.pop("RA_ONE_APPROVAL_SECRET", None)
+        try:
+            code_unset, payload_unset = resolve_supervisor_status(SupervisorIPCClient(socket_path=""))
+            self.assertEqual(code_unset, 503)
+            self.assertFalse(payload_unset["reachable"])
+            self.assertEqual(payload_unset["status"], "supervisor unreachable")
+
+            code_missing, payload_missing = resolve_supervisor_status(
+                SupervisorIPCClient(socket_path="/tmp/raone_nonexistent_supervisor.sock")
+            )
+            self.assertEqual(code_missing, 503)
+            self.assertFalse(payload_missing["reachable"])
+            self.assertEqual(payload_missing["status"], "supervisor unreachable")
+        finally:
+            if saved_sec is not None:
+                os.environ["RA_ONE_SUPERVISOR_SECRET"] = saved_sec
+            if saved_app is not None:
+                os.environ["RA_ONE_APPROVAL_SECRET"] = saved_app
+
     @unittest.skipUnless(importlib.util.find_spec("fastapi") is not None, "FastAPI not installed in current container")
     def test_fastapi_routes_enforce_auth_and_live_mutation_gate(self) -> None:
         from fastapi.testclient import TestClient
         import main as core_main
 
+        os.environ.pop("RA_ONE_SUPERVISOR_SECRET", None)
+        os.environ.pop("RA_ONE_APPROVAL_SECRET", None)
+        os.environ.pop("RA_ONE_SUPERVISOR_SOCKET", None)
         os.environ["RA_ONE_API_TOKEN"] = "test-phase1-token"
         os.environ["ALLOW_LIVE_MUTATIONS"] = "false"
         app = core_main.create_app()
@@ -124,16 +150,22 @@ class Phase1SecurityTests(unittest.TestCase):
             ("POST", "/mutations/mut_1/rollback"),
             ("GET", "/queue"),
             ("POST", "/queue/flush"),
+            ("GET", "/supervisor/status"),
             ("POST", "/chat"),
         ]:
             resp = client.request(method, path, json={"message": "hi"} if path == "/chat" else None)
             self.assertEqual(resp.status_code, 401, f"Expected 401 for {method} {path}")
 
-        # Authenticated /health includes full details and /mutations/mut_1/apply is blocked when ALLOW_LIVE_MUTATIONS=false
+        # Authenticated /health includes full details and /supervisor/status degrades cleanly to 503
         headers = {"Authorization": "Bearer test-phase1-token"}
         h_auth = client.get("/health", headers=headers)
         self.assertEqual(h_auth.status_code, 200)
         self.assertIn("providers", h_auth.json())
+        self.assertIn("version", h_auth.json())
+
+        sup_resp = client.get("/supervisor/status", headers=headers)
+        self.assertEqual(sup_resp.status_code, 503)
+        self.assertFalse(sup_resp.json()["reachable"])
 
         apply_resp = client.post("/mutations/mut_1/apply", headers=headers)
         self.assertEqual(apply_resp.status_code, 403)

@@ -95,6 +95,10 @@ IMMUTABLE_KERNEL_FILES = {
     "security_scope.toml",
     "raone.py",
     "ra_one_core/raone.py",
+    "version.py",
+    "ra_one_core/version.py",
+    "version",
+    "changelog.md",
     "dockerfile",
     "ra_one_core/dockerfile",
     "requirements.txt",
@@ -142,6 +146,9 @@ IMMUTABLE_BASENAMES = {
     "simulation.py",
     "security_scope.toml",
     "raone.py",
+    "version.py",
+    "version",
+    "changelog.md",
     "dockerfile",
     "requirements.txt",
     "docker-compose.yml",
@@ -225,6 +232,10 @@ TIER_C_IMMUTABLE_FILES = {
     "security_scope.toml",
     "raone.py",
     "ra_one_core/raone.py",
+    "version.py",
+    "ra_one_core/version.py",
+    "version",
+    "changelog.md",
     "dockerfile",
     "ra_one_core/dockerfile",
     "requirements.txt",
@@ -269,6 +280,32 @@ class LedgerCorruptError(RuntimeError):
 
 def _sha256_text(content: str) -> str:
     return hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+
+def _compute_tree_sha256(root_dir: str) -> str:
+    root_real = os.path.realpath(os.path.abspath(root_dir))
+    h = hashlib.sha256()
+    ignore_dirs = {".git", "__pycache__", ".raone_snapshots", ".raone_releases", ".raone_candidates", "data", "node_modules"}
+    for cur_root, dirs, files in os.walk(root_real):
+        dirs[:] = sorted(d for d in dirs if d not in ignore_dirs)
+        for fname in sorted(files):
+            fpath = os.path.join(cur_root, fname)
+            if os.path.islink(fpath):
+                continue
+            rel = os.path.relpath(fpath, root_real).replace("\\", "/")
+            h.update(rel.encode("utf-8"))
+            h.update(b"\x00")
+            try:
+                with open(fpath, "rb") as fh:
+                    while True:
+                        chunk = fh.read(65536)
+                        if not chunk:
+                            break
+                        h.update(chunk)
+            except OSError:
+                continue
+            h.update(b"\x00")
+    return h.hexdigest()
 
 
 def _is_in_immutable_package(rel_lower: str) -> bool:
@@ -451,8 +488,9 @@ class MutationEngine:
         releases_root: str = ".raone_releases",
         test_cmd: Optional[list[str]] = None,
         canary_code: Optional[str] = None,
+        candidates_root: Optional[str] = None,
     ) -> dict[str, Any]:
-        """Stage a Tier-B core mutation in an isolated git worktree/release candidate (NEVER writes to live tree)."""
+        """Stage a Tier-B core mutation in an isolated worktree/candidate dir (NEVER writes to live tree)."""
         ok, rel, err = self._normalize_rel(target_file)
         if not ok:
             return {"ok": False, "error": err}
@@ -469,7 +507,11 @@ class MutationEngine:
                 return {"ok": False, "error": f"Tier-B candidate syntax error: {syntax_err}"}
 
         cand_id = f"cand_{int(time.time() * 1000)}_{secrets.token_hex(3)}"
-        rel_root = os.path.realpath(os.path.join(self.base_dir, releases_root))
+        eff_root = (candidates_root or os.getenv("RA_ONE_CANDIDATES_DIR", "").strip() or releases_root).strip()
+        if os.path.isabs(eff_root):
+            rel_root = os.path.realpath(eff_root)
+        else:
+            rel_root = os.path.realpath(os.path.join(self.base_dir, eff_root))
         os.makedirs(rel_root, exist_ok=True)
         cand_dir = os.path.join(rel_root, cand_id)
 
@@ -490,7 +532,15 @@ class MutationEngine:
             shutil.copytree(
                 self.base_dir,
                 cand_dir,
-                ignore=shutil.ignore_patterns(".git", ".raone_releases", ".raone_snapshots", "data", "__pycache__", "node_modules"),
+                ignore=shutil.ignore_patterns(
+                    ".git",
+                    ".raone_releases",
+                    ".raone_snapshots",
+                    ".raone_candidates",
+                    "data",
+                    "__pycache__",
+                    "node_modules",
+                ),
             )
 
         cand_target = os.path.realpath(os.path.join(cand_dir, rel))
@@ -524,6 +574,7 @@ class MutationEngine:
                     "error": f"Candidate canary failed: {canary_res.traceback_text[:400]}",
                 }
 
+        cand_sha = _compute_tree_sha256(cand_dir)
         with self._ledger_lock():
             ledger = self._read_ledger_unlocked()
             ledger.append(
@@ -532,6 +583,7 @@ class MutationEngine:
                     "tier": "B",
                     "target_file": rel,
                     "candidate_dir": cand_dir,
+                    "candidate_sha256": cand_sha,
                     "used_git_worktree": used_git_worktree,
                     "code_sha256": _sha256_text(new_code),
                     "status": "candidate_verified",
@@ -546,6 +598,7 @@ class MutationEngine:
             "tier": "B",
             "target_file": rel,
             "candidate_dir": cand_dir,
+            "candidate_sha256": cand_sha,
             "used_git_worktree": used_git_worktree,
             "status": "candidate_verified",
         }
@@ -554,14 +607,18 @@ class MutationEngine:
         self,
         target_file: str,
         new_code: str,
-        release_manager: Any,
-        health_check_fn: Any,
+        release_manager: Optional[Any] = None,
+        health_check_fn: Optional[Any] = None,
         releases_root: str = ".raone_releases",
+        candidates_root: Optional[str] = None,
         test_cmd: Optional[list[str]] = None,
         canary_code: Optional[str] = None,
         audit_fn: Optional[Any] = None,
+        ipc_client: Optional[Any] = None,
+        policy_context: Optional[Any] = None,
+        post_flip_check_code: Optional[str] = None,
     ) -> dict[str, Any]:
-        """End-to-end Tier-B evolution: stage candidate -> test/canary -> audit -> supervisor promote -> auto-rollback (D9)."""
+        """End-to-end Tier-B evolution: policy -> stage candidate -> test/canary -> audit -> supervisor promote/auto-revert (R8)."""
         if not self.is_live_mutations_enabled():
             return {
                 "ok": False,
@@ -570,10 +627,27 @@ class MutationEngine:
                 "error": "ALLOW_LIVE_MUTATIONS=true is required for end-to-end Tier-B promotion.",
             }
 
+        if policy_context is not None:
+            from tools_policy import PolicyEngine
+
+            decision = PolicyEngine().authorize(
+                "promote_tier_b",
+                {"target_file": target_file, "code_sha256": _sha256_text(new_code)},
+                policy_context,
+            )
+            if not decision.allowed:
+                return {
+                    "ok": False,
+                    "stage": "policy",
+                    "reverted": False,
+                    "error": decision.reason,
+                }
+
         staged = self.stage_tier_b_candidate(
             target_file=target_file,
             new_code=new_code,
             releases_root=releases_root,
+            candidates_root=candidates_root,
             test_cmd=test_cmd,
             canary_code=canary_code,
         )
@@ -587,6 +661,59 @@ class MutationEngine:
             }
 
         cand_dir = str(staged["candidate_dir"])
+        cand_sha = str(staged["candidate_sha256"])
+
+        effective_ipc = ipc_client
+        if effective_ipc is None:
+            sock_path = os.getenv("RA_ONE_SUPERVISOR_SOCKET", "").strip()
+            if sock_path:
+                from supervisor.ipc import SupervisorIPCClient
+
+                effective_ipc = SupervisorIPCClient(socket_path=sock_path)
+
+        # Preferred split-process path: hand candidate dir + expected SHA-256 to external Supervisor over IPC
+        if effective_ipc is not None and getattr(effective_ipc, "configured", False):
+            prom = effective_ipc.promote_candidate(
+                candidate_dir=cand_dir,
+                target_file=str(staged["target_file"]),
+                expected_sha256=cand_sha,
+                canary_code=canary_code,
+                test_cmd=test_cmd,
+                post_flip_check_code=post_flip_check_code,
+            )
+            if not prom.get("ok"):
+                return {
+                    "ok": False,
+                    "stage": str(prom.get("stage") or "supervisor_promote"),
+                    "reverted": bool(prom.get("reverted", False)),
+                    "mutation_id": staged["mutation_id"],
+                    "candidate_dir": cand_dir,
+                    "candidate_sha256": cand_sha,
+                    "active_release": prom.get("active_release"),
+                    "error": str(prom.get("error") or "Supervisor IPC promotion failed"),
+                }
+            return {
+                "ok": True,
+                "stage": "promoted",
+                "reverted": False,
+                "mutation_id": staged["mutation_id"],
+                "candidate_dir": cand_dir,
+                "candidate_sha256": cand_sha,
+                "active_release": prom.get("active_release"),
+                "last_known_good": prom.get("last_known_good"),
+            }
+
+        # Fallback for single-process unit tests only when IPC is not configured and explicit release_manager provided
+        if release_manager is None:
+            return {
+                "ok": False,
+                "stage": "supervisor_ipc",
+                "reverted": False,
+                "mutation_id": staged["mutation_id"],
+                "candidate_dir": cand_dir,
+                "error": "Supervisor IPC socket (RA_ONE_SUPERVISOR_SOCKET) or explicit release_manager is required.",
+            }
+
         effective_audit_fn = audit_fn
         if effective_audit_fn is None:
             from audit_log import AuditLogger, default_tier_b_auditor
@@ -618,7 +745,8 @@ class MutationEngine:
                     "error": audit_reason,
                 }
 
-        prom = release_manager.promote_release(cand_dir, health_check_fn)
+        check_fn = health_check_fn or (lambda _cur: True)
+        prom = release_manager.promote_release(cand_dir, check_fn)
         if not prom.get("ok"):
             return {
                 "ok": False,
@@ -636,6 +764,7 @@ class MutationEngine:
             "reverted": False,
             "mutation_id": staged["mutation_id"],
             "candidate_dir": cand_dir,
+            "candidate_sha256": cand_sha,
             "active_release": prom.get("active_release"),
             "last_known_good": prom.get("last_known_good"),
         }

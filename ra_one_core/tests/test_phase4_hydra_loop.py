@@ -272,6 +272,7 @@ from hydra_router import (  # noqa: E402
 )
 from memory_store import EpisodicMemoryStore  # noqa: E402
 from mutation_engine import MutationEngine  # noqa: E402
+from tools_policy import PolicyContext  # noqa: E402
 
 
 class Phase4HydraLoopAndMemoryTests(unittest.TestCase):
@@ -538,7 +539,7 @@ class Phase4HydraLoopAndMemoryTests(unittest.TestCase):
             hit = asyncio.run(mem.recall_async("binary search tree inorder", top_k=3))
             self.assertEqual(len(hit), 1)
 
-            # Verify sandbox_node audit_code blocks denylisted files & rejects binary files cleanly
+            # Verify sandbox_node audit_code blocks denylisted files & rejects binary files cleanly via graph.ainvoke
             mut = MutationEngine(base_dir=tdir)
             with open(os.path.join(tdir, ".env"), "w", encoding="utf-8") as f:
                 f.write("SECRET=1\n")
@@ -549,16 +550,37 @@ class Phase4HydraLoopAndMemoryTests(unittest.TestCase):
             async def _noop_emit(_t, _c):
                 return None
 
-            graph = build_agent_graph(router=HydraRouter(), memory=mem, emit=_noop_emit, mutation_engine=mut)
-            if hasattr(graph, "_nodes"):
-                sb_node = graph._nodes["sandbox"]
-                res_env = asyncio.run(sb_node({"task": "audit", "action": "audit_code", "target_file": ".env"}))
+            router_audit = HydraRouter()
+            prev_gem = os.environ.get("GEMINI_API_KEY")
+            os.environ["GEMINI_API_KEY"] = "test-audit-gem-key"
+            try:
+                pol_ctx = PolicyContext(workdir=tdir)
+                graph = build_agent_graph(router=router_audit, memory=mem, emit=_noop_emit, mutation_engine=mut, policy_context=pol_ctx)
+
+                env_reply = '```json\n{"thought":"audit env","plan":["audit"],"action":"audit_code","target_file":".env"}\n```'
+                with patch.object(router_audit, "_call_gemini", return_value=(env_reply, 10, "gemini-2.5-flash", 5)):
+                    res_env = asyncio.run(graph.ainvoke({"task": "audit .env", "max_iterations": 1, "status": "init"}))
                 self.assertEqual(res_env["exit_code"], 1)
                 self.assertIn("AUDIT ACCESS DENIED", res_env["traceback"])
 
-                res_bin = asyncio.run(sb_node({"task": "audit", "action": "audit_code", "target_file": "strategies/blob.bin"}))
+                bin_reply = '```json\n{"thought":"audit bin","plan":["audit"],"action":"audit_code","target_file":"strategies/blob.bin"}\n```'
+                critic_reply = '```json\n{"approved": false, "faults": ["binary"], "corrective_directive": "stop"}\n```'
+                with patch.object(
+                    router_audit,
+                    "_call_gemini",
+                    side_effect=[
+                        (bin_reply, 10, "gemini-2.5-flash", 5),
+                        (critic_reply, 10, "gemini-2.5-flash", 5),
+                    ],
+                ):
+                    res_bin = asyncio.run(graph.ainvoke({"task": "audit blob", "max_iterations": 1, "status": "init"}))
                 self.assertEqual(res_bin["exit_code"], 1)
                 self.assertIn("BinaryFileError", res_bin["traceback"])
+            finally:
+                if prev_gem is None:
+                    os.environ.pop("GEMINI_API_KEY", None)
+                else:
+                    os.environ["GEMINI_API_KEY"] = prev_gem
 
         ctx = _append_newest_web_context("OLD_BLOCK_" * 50, "NEWEST_SIGNAL", max_chars=40)
         self.assertIn("NEWEST_SIGNAL", ctx)

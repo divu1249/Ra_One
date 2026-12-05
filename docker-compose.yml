@@ -13,19 +13,27 @@ services:
         "/var/lib/raone/supervisor",
         "--releases-root",
         "/var/lib/raone/releases",
+        "--candidates-root",
+        "/var/lib/raone/candidates",
         "--socket-path",
         "/run/raone/supervisor.sock",
       ]
     user: "10002:10002"
+    group_add:
+      - "10100"
+    pid: "service:ra_one_matrix"
     read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=32m
     volumes:
       - ra_one_supervisor_state:/var/lib/raone/supervisor
       - ra_one_releases:/var/lib/raone/releases
+      - ra_one_candidates:/var/lib/raone/candidates:ro
       - ra_one_supervisor_ipc:/run/raone
     cap_drop:
       - ALL
+    cap_add:
+      - KILL
     security_opt:
       - no-new-privileges:true
     mem_limit: 256m
@@ -38,6 +46,8 @@ services:
       - RA_ONE_WATCHDOG_SECRET=${RA_ONE_WATCHDOG_SECRET:-}
       - RA_ONE_APPROVAL_SECRET=${RA_ONE_APPROVAL_SECRET:-}
       - RA_ONE_SUPERVISOR_SOCKET=/run/raone/supervisor.sock
+      - RA_ONE_IPC_GID=10100
+      - RA_ONE_CANDIDATES_DIR=/var/lib/raone/candidates
       - HYDRA_DEADLINE_SECONDS=${HYDRA_DEADLINE_SECONDS:-45}
       - SANDBOX_TIMEOUT_SECONDS=${SANDBOX_TIMEOUT_SECONDS:-10}
       - RA_ONE_BUDGET_USD=${RA_ONE_BUDGET_USD:-0}
@@ -80,6 +90,8 @@ services:
       context: ./ra_one_core
     container_name: ra_one_containment_grid
     user: "10001:10001"
+    group_add:
+      - "10100"
     depends_on:
       sandbox_runner:
         condition: service_healthy
@@ -95,7 +107,8 @@ services:
       - /tmp:rw,noexec,nosuid,size=128m
     volumes:
       - ra_one_snapshots:/app/.raone_snapshots
-      - ra_one_releases:/app/.raone_releases:ro
+      - ra_one_releases:/var/lib/raone/releases:ro
+      - ra_one_candidates:/var/lib/raone/candidates
       - ra_one_data:/app/data
       - ra_one_learned_tools:/app/tools/learned
       - ra_one_strategies:/app/strategies
@@ -118,7 +131,11 @@ services:
       - RA_ONE_API_TOKEN=${RA_ONE_API_TOKEN:-}
       - RA_ONE_APPROVAL_SECRET=${RA_ONE_APPROVAL_SECRET:-}
       - RA_ONE_REQUIRE_PERSISTENT_APPROVAL_SECRET=${RA_ONE_REQUIRE_PERSISTENT_APPROVAL_SECRET:-false}
+      - RA_ONE_SUPERVISOR_REQUIRED=${RA_ONE_SUPERVISOR_REQUIRED:-true}
       - RA_ONE_SUPERVISOR_SOCKET=/run/raone/supervisor.sock
+      - RA_ONE_SUPERVISOR_GRACE_SECONDS=${RA_ONE_SUPERVISOR_GRACE_SECONDS:-15}
+      - RA_ONE_CANDIDATES_DIR=/var/lib/raone/candidates
+      - RA_ONE_RELEASES_DIR=/var/lib/raone/releases
       - RA_ONE_SANDBOX_BACKEND=${RA_ONE_SANDBOX_BACKEND:-remote}
       - RA_ONE_ALLOW_INSECURE_SUBPROCESS=${RA_ONE_ALLOW_INSECURE_SUBPROCESS:-false}
       - RA_ONE_SANDBOX_URL=${RA_ONE_SANDBOX_URL:-http://sandbox_runner:8090/execute}
@@ -185,6 +202,7 @@ networks:
 volumes:
   ra_one_snapshots:
   ra_one_releases:
+  ra_one_candidates:
   ra_one_supervisor_state:
   ra_one_supervisor_ipc:
   ra_one_data:

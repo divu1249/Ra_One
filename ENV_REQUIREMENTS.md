@@ -72,6 +72,10 @@ Run `python3 raone.py env init` to generate a mode-`0600` `.env` template, and `
 | `RA_ONE_CONFIRMATION_TTL_SECONDS` | Policy | `300` | Expiry window for single-use `(action, args_hash)` confirmations |
 | `RA_ONE_HEARTBEAT_INTERVAL_SECONDS` | Supervisor | `5` | Background heartbeat period (`< lease/3`) |
 | `RA_ONE_SUPERVISOR_SOCKET` | Supervisor IPC | `""` (e.g. `/run/raone/supervisor.sock`) | Unix socket path for out-of-process supervisor |
+| `RA_ONE_SUPERVISOR_GRACE_SECONDS` | Supervisor IPC | `15` | Grace window before unreachable supervisor causes fail-closed T2/T3 denial & `BLOCKED` transition |
+| `RA_ONE_IPC_GID` | Supervisor IPC | `10100` (optional int) | Shared Unix group ID applied (`chmod 0660`) on supervisor IPC socket |
+| `RA_ONE_CANDIDATES_DIR` | Evolution | `""` (e.g. `/var/lib/raone/candidates`) | Shared staging directory for Tier-B candidates verified by supervisor IPC |
+| `RA_ONE_RELEASES_DIR` | Evolution | `""` (e.g. `/var/lib/raone/releases`) | Supervisor-owned immutable release trees & `current` / `last_known_good` symlinks |
 | `RA_ONE_ALLOW_HARDWARE` | Hardware | `false` | `false` denies GPIO/Serial hardware actuators |
 | `RA_ONE_ALLOWED_PINS` | Hardware | `""` (comma-separated ints) | Allowlisted BCM pins |
 | `RA_ONE_ALLOWED_SERIAL_PORTS` | Hardware | `""` (comma-separated paths) | Allowlisted serial devices |
@@ -82,6 +86,7 @@ Run `python3 raone.py env init` to generate a mode-`0600` `.env` template, and `
 | `RESPECT_ROBOTS_TXT` | Web Scraper | `true` | Respects `robots.txt` directives |
 | `SUPABASE_URL` / `SUPABASE_KEY` | Cloud Memory | `""` | Falls back to local SQLite + JSON episodic memory |
 | `RA_ONE_AUDIT_LOG_PATH` | Audit | `data/supervisor/audit_chain.jsonl` | Hash-chained audit log location |
+| `RA_ONE_AUDIT_REQUIRE_ANCHOR` | Audit | `false` | Requires supervisor monotonic anchor (`audit_anchors.json`) when verifying agent audit logs |
 | `RA_ONE_WORKSPACES_CONFIG` | Workspaces | `data/workspaces.json` | Authorized workspace directories |
 | `RA_ONE_SECURITY_SCOPE_FILE` | Pillar 3 | `security_scope.toml` | Authorized defensive security targets |
 

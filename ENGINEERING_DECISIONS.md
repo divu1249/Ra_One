@@ -22,3 +22,7 @@
 
 ## ADR-006: Precedence & Secret Redaction on Env Loading
 - **Decision:** Runtime env resolution obeys `real os.environ > RA_ONE_ENV_FILE > repo .env`. All loggers, CLI outputs, error messages, telemetry exports, and audit records run through `ra_one_core.redaction.redact_secrets()` so bearer tokens, API keys, and configured secret values never appear in plaintext logs or diagnostics.
+
+## ADR-007: Container Kill Boundary (`pid: "service:ra_one_matrix"` + `CAP_KILL` vs Docker Socket Proxy)
+- **Decision:** In `docker-compose.yml`, `supervisor` (`uid 10002`) shares `ra_one_matrix` (`uid 10001`)'s PID namespace via `pid: "service:ra_one_matrix"` with `cap_add: [KILL]` after dropping `ALL` capabilities, rather than mounting `/var/run/docker.sock` or introducing a Docker API proxy.
+- **Trade-off & Rationale:** Mounting `docker.sock` exposes near-root host container-creation privileges; sharing only the `ra_one_matrix` PID namespace with distinct UIDs (`10002` vs `10001`), `SO_PEERCRED` peer verification over `/run/raone/supervisor.sock` (`raoneipc` `gid 10100`), and `CAP_KILL` enables immediate `SIGKILL` against runaway or `SIGTERM`-ignoring agent workers (`PGID`/`PID`) without elevating filesystem or Docker host privileges.

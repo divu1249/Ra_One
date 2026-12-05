@@ -10,6 +10,14 @@ redact_findings = true
 hosts = ["127.0.0.1", "localhost", "::1"]
 workspace_relative_only = true
 
+[allowed_path_scope]
+blocked_prefixes = ["/etc", "/root", "/proc", "/sys", "/dev", "/var/run", "/var/log"]
+blocked_segments = [".ssh", ".gnupg", ".aws", ".kube"]
+
+[t3_confirmation]
+require_t3_confirmation = true
+require_confirmation_for_network_targets = true
+
 [allowed_defensive_checks]
 checks = [
   "secret_scan",

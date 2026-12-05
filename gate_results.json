@@ -1,0 +1,99 @@
+{
+  "generated_at_epoch": 1796478720.116,
+  "overall_no_failures": true,
+  "failed_gates": [],
+  "gates": {
+    "compileall": {
+      "command": "/usr/bin/python3 -m compileall -q raone.py ra_one_core scripts",
+      "returncode": 0,
+      "elapsed_ms": 172.16,
+      "summary": "exit=0",
+      "output_tail": "",
+      "gate": "compileall",
+      "status": "Verified"
+    },
+    "secret_hygiene": {
+      "command": "/usr/bin/python3 scripts/check_secrets.py --repo-root .",
+      "returncode": 0,
+      "elapsed_ms": 189.81,
+      "summary": "OK: 0 violations across 129 files (workspace walk (no .git mounted)).",
+      "output_tail": "OK: 0 violations across 129 files (workspace walk (no .git mounted)).",
+      "gate": "secret_hygiene",
+      "status": "Verified"
+    },
+    "version_sync": {
+      "gate": "version_sync",
+      "status": "Verified",
+      "version_file": "5.0",
+      "module_version": "5.0",
+      "changelog_top": "5.0",
+      "dockerfile_version": "5.0",
+      "cli_version_output": "raone 5.0"
+    },
+    "ast_hygiene": {
+      "gate": "ast_hygiene",
+      "status": "Verified",
+      "files_scanned": 72,
+      "issue_count": 0,
+      "issues": [],
+      "summary": "AST hygiene checked 72 files: 0 issue(s)."
+    },
+    "ruff": {
+      "status": "Blocked",
+      "blocker": "ruff binary not installed in container"
+    },
+    "bandit": {
+      "status": "Blocked",
+      "blocker": "bandit binary not installed in container"
+    },
+    "pip_audit": {
+      "status": "Blocked",
+      "blocker": "pip-audit binary not installed in container"
+    },
+    "python_unittest": {
+      "command": "/usr/bin/python3 -m unittest discover -s ra_one_core/tests -v",
+      "returncode": 0,
+      "elapsed_ms": 25875.0,
+      "summary": "OK (skipped=1)",
+      "output_tail": "ChromaDB semantic memory unavailable (No module named 'chromadb'); using SQLite keyword recall.\nChromaDB semantic memory unavailable (No module named 'chromadb'); using SQLite keyword recall.\nok\ntest_knowledge_promote_rule_executes_live_sandbox_verification (test_stage5_evolution.Stage5EvolutionTests.test_knowledge_promote_rule_executes_live_sandbox_verification) ... ok\ntest_learned_tool_sha256_recorded_and_tamper_rejected (test_stage5_evolution.Stage5EvolutionTests.test_learned_tool_sha256_recorded_and_tamper_rejected) ... ok\ntest_tier_c_immutable_packages_and_kernel_locks (test_stage5_evolution.Stage5EvolutionTests.test_tier_c_immutable_packages_and_kernel_locks) ... ok\ntest_adapter_registry_emergency_stop_and_hardware_bounds (test_stage6_adapters.Stage6AdapterTests.test_adapter_registry_emergency_stop_and_hardware_bounds) ... ok\ntest_declared_tool_executor_end_to_end_with_policy_engine (test_stage6_adapters.Stage6AdapterTests.test_declared_tool_executor_end_to_end_with_policy_engine) ... ok\ntest_safe_http_adapter_ssrf_and_domain_allowlist (test_stage6_adapters.Stage6AdapterTests.test_safe_http_adapter_ssrf_and_domain_allowlist) ... ok\ntest_workdir_filesystem_adapter_containment_and_immutable_blocks (test_stage6_adapters.Stage6AdapterTests.test_workdir_filesystem_adapter_containment_and_immutable_blocks) ... ok\ntest_r1_secret_hygiene_scanner_real_and_negative_git_repos (test_v50_stabilize.Version50StabilizeAndProveTests.test_r1_secret_hygiene_scanner_real_and_negative_git_repos) ... ok\ntest_r2_docker_and_compose_hardening_configuration (test_v50_stabilize.Version50StabilizeAndProveTests.test_r2_docker_and_compose_hardening_configuration) ... ok\ntest_r3_real_sigkill_of_sigterm_ignoring_child_and_fail_closed_guard (test_v50_stabilize.Version50StabilizeAndProveTests.test_r3_real_sigkill_of_sigterm_ignoring_child_and_fail_closed_guard) ... ok\ntest_r7_supervisor_anchored_audit_catches_full_rechain_and_truncation (test_v50_stabilize.Version50StabilizeAndProveTests.test_r7_supervisor_anchored_audit_catches_full_rechain_and_truncation) ... ok\ntest_r8_tier_b_ipc_promotion_and_auto_revert_through_supervisor (test_v50_stabilize.Version50StabilizeAndProveTests.test_r8_tier_b_ipc_promotion_and_auto_revert_through_supervisor) ... ok\ntest_r9_adversarial_security_pack_evasion_and_t3_confirmation (test_v50_stabilize.Version50StabilizeAndProveTests.test_r9_adversarial_security_pack_evasion_and_t3_confirmation) ... ok\ntest_version_sync_across_repo_files_and_cli (test_v50_stabilize.Version50StabilizeAndProveTests.test_version_sync_across_repo_files_and_cli) ... ok\n----------------------------------------------------------------------\nRan 99 tests in 25.574s\nOK (skipped=1)",
+      "status": "Partially verified",
+      "note": "1 test(s) skipped due to missing optional container packages (e.g. fastapi)",
+      "tests_ran": 99,
+      "tests_skipped": 1
+    },
+    "pytest": {
+      "status": "Blocked",
+      "blocker": "pytest package not installed in container"
+    },
+    "ts_tests": {
+      "command": "npx --yes tsx --test ra_one_terminal/src/utils/streamState.test.mjs server/proxy.test.ts server/cognition.test.ts server/engines.test.ts",
+      "returncode": 0,
+      "elapsed_ms": 6493.71,
+      "summary": "# duration_ms 5423.190994",
+      "output_tail": "ok 31 - Proxy enforces strict CORS allowlist, per-IP rate limiting (anti-XFF-spoof), and /chat concurrency cap\n  ---\n  duration_ms: 159.980331\n  type: 'test'\n  ...\n# Subtest: Proxy trustProxy uses rightmost X-Forwarded-For hop and releases chat concurrency slot after abort\nok 32 - Proxy trustProxy uses rightmost X-Forwarded-For hop and releases chat concurrency slot after abort\n  ---\n  duration_ms: 4056.231456\n  type: 'test'\n  ...\n1..32\n# tests 32\n# suites 0\n# pass 32\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 5423.190994",
+      "status": "Verified"
+    },
+    "hud_build": {
+      "command": "npm run build",
+      "returncode": 0,
+      "elapsed_ms": 1749.45,
+      "summary": "- Adjust chunk size limit for this warning via build.chunkSizeWarningLimit.",
+      "output_tail": "> ra_one@1.0.0 build\n> npm run build --workspace=ra_one_terminal\n> ra_one_terminal@0.0.0 build\n> vite build\nvite v8.4.0 building client environment for production...\ntransforming...\n\u2713 2190 modules transformed.\nrendering chunks...\ncomputing gzip size...\ndist/index.html                   1.48 kB \u2502 gzip:   0.67 kB\ndist/assets/index-pCXP0nnt.css   47.99 kB \u2502 gzip:   9.29 kB\ndist/assets/index-Bh8ra_IH.js   659.67 kB \u2502 gzip: 198.21 kB\n\u2713 built in 623ms\n[plugin builtin:vite-reporter] \n(!) Some chunks are larger than 500 kB after minification. Consider:\n- Using dynamic import() to code-split the application\n- Use build.rolldownOptions.output.codeSplitting to improve chunking: https://rolldown.rs/reference/OutputOptions.codeSplitting\n- Adjust chunk size limit for this warning via build.chunkSizeWarningLimit.",
+      "status": "Verified"
+    },
+    "ts_lint": {
+      "command": "npm run lint",
+      "returncode": 0,
+      "elapsed_ms": 698.24,
+      "summary": "Finished in 79ms on 15 files with 104 rules using 4 threads.",
+      "output_tail": "> ra_one@1.0.0 lint\n> npm run lint --workspace=ra_one_terminal\n> ra_one_terminal@0.0.0 lint\n> oxlint\nFound 0 warnings and 0 errors.\nFinished in 79ms on 15 files with 104 rules using 4 threads.",
+      "status": "Verified"
+    },
+    "docker_smoke": {
+      "status": "Implemented but untested",
+      "syntax_check": "exit=0",
+      "syntax_returncode": 0,
+      "blocker": "docker binary unavailable in container"
+    }
+  }
+}

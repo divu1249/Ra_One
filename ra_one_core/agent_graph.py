@@ -544,6 +544,18 @@ def build_agent_graph(
         if kill_check_fn is not None:
             kill_reason = kill_check_fn()
             if kill_reason:
+                if kill_reason.startswith("supervisor_unreachable:"):
+                    msg = f"Fail-closed supervisor block: {kill_reason}"
+                    _safe_transition(tracker, TaskLifecycleState.BLOCKED, msg)
+                    return {
+                        "status": "blocked",
+                        "outcome": "blocked",
+                        "error_class": "safety",
+                        "halt_reason": msg,
+                        "critique": msg,
+                        "lifecycle_state": tracker.state.value,
+                        "lifecycle_history": tracker.history,
+                    }
                 msg = f"Supervisor kill triggered: {kill_reason}"
                 _safe_transition(tracker, TaskLifecycleState.KILLED, msg)
                 return {

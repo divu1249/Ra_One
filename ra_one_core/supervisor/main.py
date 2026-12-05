@@ -27,8 +27,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--base-backoff", type=float, default=0.5)
     p.add_argument("--max-backoff", type=float, default=30.0)
     p.add_argument("--releases-root", default="")
+    p.add_argument("--candidates-root", default="")
     p.add_argument("--socket-path", default="", help="Optional Unix domain socket path for IPC mode")
     p.add_argument("--ipc-only", action="store_true", help="Serve IPC/trigger loop without launching a local child")
+    p.add_argument("--allowed-uids", default="", help="Comma-separated peer UIDs authorized for IPC socket")
     p.add_argument("cmd", nargs=argparse.REMAINDER, help="Child command to supervise (after --)")
     return p
 
@@ -49,12 +51,17 @@ def main(argv: Optional[list[str]] = None) -> int:
         poll_interval_seconds=args.poll_interval,
         max_budget_usd=args.max_budget_usd,
         max_wall_seconds=args.max_wall_seconds,
+        candidates_root=args.candidates_root or os.getenv("RA_ONE_CANDIDATES_DIR", "").strip(),
     )
     rel_mgr = ReleaseManager(releases_root=args.releases_root) if args.releases_root else None
     sup = Supervisor(config=cfg, release_manager=rel_mgr)
 
+    allowed_uids: Optional[tuple[int, ...]] = None
+    if args.allowed_uids.strip():
+        allowed_uids = tuple(int(x.strip()) for x in args.allowed_uids.split(",") if x.strip().isdigit())
+
     sock_path = (args.socket_path or os.getenv("RA_ONE_SUPERVISOR_SOCKET", "")).strip()
-    ipc_server = SupervisorIPCServer(sock_path, sup.handle_ipc_request) if sock_path else None
+    ipc_server = SupervisorIPCServer(sock_path, sup.handle_ipc_request, allowed_uids=allowed_uids) if sock_path else None
     if ipc_server is not None:
         ipc_server.start()
 
@@ -64,8 +71,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             while True:
                 trig = sup.check_triggers(started)
                 if trig is not None:
-                    sup._record_status({"killed": True, "reason": trig, "ts": time.time()})
-                    print(json.dumps({"killed": True, "reason": trig}), flush=True)
+                    kill_res = sup.enforce_kill(trig)
+                    print(json.dumps(kill_res), flush=True)
                     return 4
                 time.sleep(args.poll_interval)
 

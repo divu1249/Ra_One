@@ -1,6 +1,8 @@
 from typing import Any, Literal, Optional
 from pydantic import BaseModel, Field, model_validator
 
+from version import __version__
+
 
 SSEEventType = Literal[
     "telemetry",
@@ -79,6 +81,8 @@ class ActorOutput(BaseModel):
         "http_get",
         "gpio_write",
         "serial_send",
+        "promote_tier_b",
+        "security_scan",
         "replan",
         "blocked",
     ] = Field(..., description="Selected execution primitive")
@@ -134,6 +138,7 @@ class HydraProviderStatus(BaseModel):
 class HealthResponse(BaseModel):
     status: Literal["online", "degraded", "offline"]
     core: str = "RA.ONE 2.0 // H.A.R.T."
+    version: str = Field(default=__version__)
     auth_required: bool = True
     active_tier: Literal["TIER_0", "TIER_1", "TIER_2", "TIER_3"]
     active_provider: Optional[str] = None

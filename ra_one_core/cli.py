@@ -8,7 +8,7 @@ import time
 from typing import Any, Optional
 
 from audit_log import AuditLogger
-from checkpoint_store import CheckpointStore, OUTCOME_EXIT_CODES, canonical_outcome, resolve_exit_code
+from checkpoint_store import CheckpointStore, OUTCOME_EXIT_CODES, canonical_outcome
 from env_manager import check_env_status, init_env_file, load_environment
 from redaction import install_log_redaction, redact_data
 from sandbox import get_sandbox_diagnostics
@@ -17,14 +17,16 @@ from supervisor import (
     ReleaseManager,
     Supervisor,
     SupervisorConfig,
+    SupervisorGuard,
     SupervisorIPCClient,
-    SupervisorSecurityError,
+    resolve_supervisor_status,
     write_heartbeat,
     write_signed_kill_command,
     write_signed_reset_command,
 )
+from version import __version__
 
-RA_ONE_VERSION = "2.0.0"
+RA_ONE_VERSION = __version__
 
 
 def parse_budget_usd(raw: Optional[str]) -> float:
@@ -95,6 +97,7 @@ async def execute_task_once(
     ckpt = CheckpointStore(db_path=db_path)
     sup_cfg = SupervisorConfig(state_dir=supervisor_dir, max_budget_usd=budget_usd, max_wall_seconds=wall_seconds)
     ipc_client = SupervisorIPCClient()
+    sup_guard = SupervisorGuard(ipc_client=ipc_client)
     sup = None if ipc_client.configured else Supervisor(config=sup_cfg)
     mut_engine = MutationEngine(base_dir=workdir)
     learn_engine = LearningEngine(mutation_engine=mut_engine)
@@ -117,6 +120,8 @@ async def execute_task_once(
         allowed_serial_ports=allow_serial,
         confirmed_calls=parsed_confirmed_calls,
     )
+    pol_ctx.supervisor_required = sup_guard.required
+    pol_ctx.supervisor_check_fn = sup_guard.is_reachable_or_in_grace
     allowed_dom_set = set(pol_ctx.allowed_domains) if pol_ctx.allowed_domains else None
     web = WebIntelligenceEngine(knowledge_store=learn_engine.knowledge, allowed_domains=allowed_dom_set)
     rtr = router or HydraRouter()
@@ -209,7 +214,6 @@ async def execute_task_once(
 
     started_wall = time.time()
     hb_seq = {"n": 0}
-    last_ipc_trigger: dict[str, Optional[str]] = {"reason": None}
     hb_interval = min(
         max(0.25, float(os.getenv("RA_ONE_HEARTBEAT_INTERVAL_SECONDS", "5") or "5")),
         max(0.5, sup_cfg.lease_seconds / 3.0),
@@ -224,22 +228,18 @@ async def execute_task_once(
         seq_val = max(hb_seq["n"], int(st.get("hb_seq", 0)))
         hb_seq["n"] = seq_val
         step_val = str(st.get("hb_step") or st.get("action") or "running")
-        cost_val = float(st.get("cost_usd", 0.0))
-        tok_val = int(st.get("tokens_used", 0))
+        usage = rtr.get_scope_usage(run_id)
+        cost_val = max(float(st.get("cost_usd", 0.0)), float(usage.get("cost_usd", 0.0)))
+        tok_val = max(int(st.get("tokens_used", 0)), int(usage.get("tokens_used", 0)))
         if ipc_client.configured:
-            try:
-                resp = ipc_client.send_heartbeat(
-                    run_id=run_id,
-                    seq=seq_val,
-                    step=step_val,
-                    cost_usd=cost_val,
-                    tokens_used=tok_val,
-                )
-                if resp.get("killed") and resp.get("trigger"):
-                    last_ipc_trigger["reason"] = str(resp["trigger"])
-                return
-            except Exception:
-                pass
+            sup_guard.send_heartbeat(
+                run_id=run_id,
+                seq=seq_val,
+                step=step_val,
+                cost_usd=cost_val,
+                tokens_used=tok_val,
+            )
+            return
         write_heartbeat(
             state_dir=supervisor_dir,
             run_id=run_id,
@@ -250,8 +250,8 @@ async def execute_task_once(
         )
 
     def _kill_check() -> Optional[str]:
-        if last_ipc_trigger["reason"] is not None:
-            return last_ipc_trigger["reason"]
+        if ipc_client.configured:
+            return sup_guard.check_kill_or_unreachable()
         if sup is not None:
             return sup.check_triggers(started_wall)
         return None
@@ -400,6 +400,7 @@ async def run_daemon(
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="raone", description="Ra.One 2.0 Deterministic Autonomous Agent CLI")
+    parser.add_argument("--version", action="version", version=f"raone {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
     run_p = sub.add_parser("run", help="Execute a task to deterministic completion/blocked/killed state")
@@ -515,6 +516,8 @@ def build_parser() -> argparse.ArgumentParser:
     audit_sub = audit_p.add_subparsers(dest="audit_command", required=True)
     audit_v = audit_sub.add_parser("verify", help="Verify SHA-256 hash chain on audit_log.jsonl")
     audit_v.add_argument("--path", default="data/audit_log.jsonl")
+    audit_v.add_argument("--supervisor-dir", default="data/supervisor")
+    audit_v.add_argument("--require-anchor", action="store_true", help="Require external supervisor anchor match")
     audit_v.add_argument("--json", action="store_true", dest="jsonl")
     audit_s = audit_sub.add_parser("summary", help="Summarize recent audit log events, providers, and costs")
     audit_s.add_argument("--path", default="data/audit_log.jsonl")
@@ -565,6 +568,7 @@ def build_parser() -> argparse.ArgumentParser:
     sec_p.add_argument("--path", default=".", help="Workspace directory to scan")
     sec_p.add_argument("--check-request", default="", help="Optional request text to screen against defensive policy")
     sec_p.add_argument("--target-host", default="", help="Optional target host/URL to verify against security_scope.toml")
+    sec_p.add_argument("--confirm-scan", action="store_true", help="Explicit T3 confirmation for target-host / scoped scan")
     sec_p.add_argument("--db-path", default="data/ra_one_checkpoints.db")
     sec_p.add_argument("--json", action="store_true", dest="jsonl")
 
@@ -602,12 +606,16 @@ def run_doctor(
         db_ok = False
         db_err = str(exc)
 
-    sup = Supervisor(config=SupervisorConfig(state_dir=supervisor_dir, require_secret=False))
-    sup_status = sup.read_status()
+    ipc_client = SupervisorIPCClient()
+    sup_ipc_configured = ipc_client.configured
+    if sup_ipc_configured:
+        _, sup_status = resolve_supervisor_status(ipc_client)
+    else:
+        sup = Supervisor(config=SupervisorConfig(state_dir=supervisor_dir, require_secret=False))
+        sup_status = sup.read_status()
     sup_secret_configured = bool(
         os.getenv("RA_ONE_SUPERVISOR_SECRET", "").strip() or os.getenv("RA_ONE_APPROVAL_SECRET", "").strip()
     )
-    sup_ipc_configured = SupervisorIPCClient().configured
     if os.getenv("RA_ONE_SUPERVISOR_REQUIRED", "true").strip().lower() == "true" and not (
         sup_secret_configured or sup_ipc_configured
     ):
@@ -619,7 +627,7 @@ def run_doctor(
     healthy = db_ok and not warnings and bool(configured_providers)
     return {
         "healthy": healthy,
-        "version": RA_ONE_VERSION,
+        "version": __version__,
         "warnings": warnings,
         "sandbox": sandbox_diag,
         "hardware": hw.to_dict(),
@@ -630,6 +638,7 @@ def run_doctor(
             "state_dir": supervisor_dir,
             "persistent_secret_configured": sup_secret_configured,
             "ipc_socket_configured": sup_ipc_configured,
+            "reachable": bool(sup_status.get("reachable", not sup_ipc_configured)),
             "sentinel_present": bool(sup_status.get("sentinel_present")),
         },
         "providers": {
@@ -687,11 +696,17 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     if args.command == "status":
         ckpt = CheckpointStore(db_path=args.db_path)
-        sup = Supervisor(config=SupervisorConfig(state_dir=args.supervisor_dir, require_secret=False))
+        ipc_client = SupervisorIPCClient()
+        if ipc_client.configured:
+            _, sup_status = resolve_supervisor_status(ipc_client)
+        else:
+            sup = Supervisor(config=SupervisorConfig(state_dir=args.supervisor_dir, require_secret=False))
+            sup_status = sup.read_status()
         audit_path = os.path.join(os.path.dirname(os.path.abspath(args.db_path)), "audit_log.jsonl")
         audit_sum = AuditLogger(audit_path).summarize()
         payload: dict[str, Any] = {
-            "supervisor": sup.read_status(),
+            "version": __version__,
+            "supervisor": sup_status,
             "run": ckpt.load_checkpoint(args.run_id) if args.run_id else None,
             "recent_runs": ckpt.list_runs(limit=10),
             "audit_summary": audit_sum,
@@ -791,7 +806,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     if args.command == "version":
         _print_output(
-            {"name": "raone", "version": RA_ONE_VERSION, "python": sys.version.split()[0]},
+            {"name": "raone", "version": __version__, "python": sys.version.split()[0]},
             bool(args.jsonl),
         )
         return 0
@@ -833,7 +848,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     if args.command == "audit":
         auditor = AuditLogger(args.path)
         if args.audit_command == "verify":
-            res = auditor.verify_chain()
+            ipc_client = SupervisorIPCClient()
+            res = auditor.verify_chain(
+                ipc_client=ipc_client if ipc_client.configured else None,
+                supervisor_state_dir=args.supervisor_dir or None,
+                require_anchor=True if args.require_anchor else None,
+            )
             _print_output(res, bool(args.jsonl))
             return 0 if res.get("ok") else 1
         if args.audit_command == "summary":
@@ -940,6 +960,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             args.path,
             request_text=args.check_request,
             target_host=args.target_host or None,
+            confirmed=bool(args.confirm_scan),
+            require_t3_confirmation=bool(args.target_host),
         )
         _print_output(res, bool(args.jsonl))
         if res.get("blocked"):

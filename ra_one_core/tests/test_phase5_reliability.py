@@ -1,5 +1,4 @@
 import asyncio
-import importlib.util
 import json
 import os
 import signal
@@ -8,7 +7,6 @@ import sys
 import tempfile
 import threading
 import time
-import types
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from unittest.mock import patch
@@ -37,33 +35,6 @@ from supervisor import (  # noqa: E402
     write_signed_kill_command,
 )
 from tools_policy import PolicyContext, PolicyEngine  # noqa: E402
-
-
-async def _run_graph_linear(graph, initial_state: dict) -> dict:
-    """Drive compiled LangGraph OR fallback _FakeCompiledGraph deterministically in stdlib-only containers."""
-    if not hasattr(graph, "_nodes"):
-        return await graph.ainvoke(initial_state)
-
-    nodes = graph._nodes
-    state = dict(initial_state)
-    state.update(await nodes["retrieve_memory"](state))
-    for _ in range(int(state.get("max_iterations", 5)) + 3):
-        state.update(await nodes["actor"](state))
-        if state.get("status") in ("killed", "budget_halted", "blocked"):
-            state.update(await nodes["critic"](state))
-            break
-        state.update(await nodes["sandbox"](state))
-        if state.get("status") == "web_gathered" and int(state.get("iteration_count", 0)) < int(state.get("max_iterations", 5)):
-            continue
-        state.update(await nodes["critic"](state))
-        if state.get("status") == "approved":
-            state.update(await nodes["write_memory"](state))
-            break
-        if state.get("status") in ("halted", "budget_halted", "killed", "blocked"):
-            break
-        if int(state.get("iteration_count", 0)) >= int(state.get("max_iterations", 5)):
-            break
-    return state
 
 
 class Phase5ReliabilityTests(unittest.TestCase):
@@ -97,24 +68,6 @@ class Phase5ReliabilityTests(unittest.TestCase):
                 initial_state={"iteration_count": 0, "tokens_used": 0},
             )
 
-            calls = {"n": 0}
-
-            async def _actor_crash_on_step1(*_args, **_kwargs):
-                calls["n"] += 1
-                if calls["n"] == 1:
-                    # Step 1 writes wrong content so verifier rejects and checkpoints iteration 1
-                    payload = (
-                        '```json\n{"thought":"attempt 1","plan":["write","verify"],"action":"fs_write_workdir","target_file":"out.txt"}\n```\n'
-                        '```python\nWRONG_CONTENT\n```'
-                    )
-                    return payload, 40, "gemini-2.5-flash", 10
-                # Resumed Step 2 writes exact expected content
-                payload = (
-                    '```json\n{"thought":"attempt 2","plan":["write","verify"],"action":"fs_write_workdir","target_file":"out.txt"}\n```\n'
-                    '```python\nRESUMED_OK\n```'
-                )
-                return payload, 35, "gemini-2.5-flash", 9
-
             async def _noop_emit(_t, _c):
                 return None
 
@@ -130,24 +83,29 @@ class Phase5ReliabilityTests(unittest.TestCase):
                 run_id=run_id,
             )
 
-            # Simulate crash during actor call #2 (after iteration 1 was checkpointed)
-            with patch.object(router, "_call_gemini", side_effect=[
-                asyncio.Future() if False else (
-                    '```json\n{"thought":"attempt 1","plan":["write","verify"],"action":"fs_write_workdir","target_file":"out.txt"}\n```\n'
-                    '```python\nWRONG_CONTENT\n```',
-                    40,
-                    "gemini-2.5-flash",
-                    10,
-                ),
-                RuntimeError("SIMULATED_PROCESS_CRASH"),
-            ]):
-                if hasattr(graph1, "_nodes"):
-                    st = {"run_id": run_id, "task": "Write out.txt with RESUMED_OK", "max_iterations": 4}
-                    st.update(asyncio.run(graph1._nodes["retrieve_memory"](st)))
-                    st.update(asyncio.run(graph1._nodes["actor"](st)))
-                    st.update(asyncio.run(graph1._nodes["sandbox"](st)))
-                    st.update(asyncio.run(graph1._nodes["critic"](st)))
-                    self.assertEqual(st["iteration_count"], 1)
+            # Simulate real crash during actor call #2 inside compiled graph ainvoke (after iteration 1 checkpointed)
+            first_attempt_payload = (
+                '```json\n{"thought":"attempt 1","plan":["write","verify"],"action":"fs_write_workdir","target_file":"out.txt"}\n```\n'
+                '```python\nWRONG_CONTENT\n```'
+            )
+            with patch.object(
+                router,
+                "_call_gemini",
+                side_effect=[
+                    (first_attempt_payload, 40, "gemini-2.5-flash", 10),
+                    RuntimeError("SIMULATED_PROCESS_CRASH"),
+                ],
+            ):
+                with self.assertRaisesRegex(RuntimeError, "SIMULATED_PROCESS_CRASH"):
+                    asyncio.run(
+                        graph1.ainvoke(
+                            {
+                                "run_id": run_id,
+                                "task": "Write out.txt with RESUMED_OK",
+                                "max_iterations": 4,
+                            }
+                        )
+                    )
 
             # Fresh CheckpointStore instance loads checkpoint from disk after crash
             ckpt2 = CheckpointStore(db_path=db_path)
@@ -157,8 +115,10 @@ class Phase5ReliabilityTests(unittest.TestCase):
             self.assertEqual(loaded["iteration_count"], 1)
             self.assertEqual(loaded["tokens_used"], 40)
             self.assertTrue(len(loaded["state"]["messages_history"]) >= 2)
+            with open(os.path.join(tdir, "out.txt"), "r", encoding="utf-8") as fh:
+                self.assertEqual(fh.read().strip(), "WRONG_CONTENT")
 
-            # Resume from checkpoint: continues from iteration 1 -> iteration 2 and passes!
+            # Resume from checkpoint via real compiled graph ainvoke: continues at iteration 2 WITHOUT re-running iteration 1
             router2 = HydraRouter()
             graph2 = build_agent_graph(
                 router=router2,
@@ -175,10 +135,20 @@ class Phase5ReliabilityTests(unittest.TestCase):
             resumed_state["task"] = loaded["task"]
             resumed_state["max_iterations"] = 4
 
-            with patch.object(router2, "_call_gemini", side_effect=_actor_crash_on_step1):
-                calls["n"] = 1  # Next call produces RESUMED_OK
-                final_state = asyncio.run(_run_graph_linear(graph2, resumed_state))
+            resume_calls = {"n": 0}
 
+            async def _actor_resume_step2(*_args, **_kwargs):
+                resume_calls["n"] += 1
+                payload = (
+                    '```json\n{"thought":"attempt 2","plan":["write","verify"],"action":"fs_write_workdir","target_file":"out.txt"}\n```\n'
+                    '```python\nRESUMED_OK\n```'
+                )
+                return payload, 35, "gemini-2.5-flash", 9
+
+            with patch.object(router2, "_call_gemini", side_effect=_actor_resume_step2):
+                final_state = asyncio.run(graph2.ainvoke(resumed_state))
+
+            self.assertEqual(resume_calls["n"], 1)
             self.assertEqual(final_state["status"], "verified")
             self.assertEqual(final_state["outcome"], "done")
             self.assertEqual(final_state["confidence"], "high")

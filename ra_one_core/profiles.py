@@ -1,6 +1,5 @@
 import os
 import shutil
-import socket
 import urllib.request
 from dataclasses import asdict, dataclass
 from typing import Any, Literal, Optional

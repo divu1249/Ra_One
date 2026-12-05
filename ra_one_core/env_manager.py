@@ -63,6 +63,10 @@ ENV_SPECS: tuple[EnvVarSpec, ...] = (
     EnvVarSpec("RA_ONE_CONFIRMATION_TTL_SECONDS", "policy", "config", False, "300", "int", (), "", "Per-call confirmation TTL"),
     EnvVarSpec("RA_ONE_HEARTBEAT_INTERVAL_SECONDS", "supervisor", "config", False, "5", "float", (), "", "Background heartbeat cadence"),
     EnvVarSpec("RA_ONE_SUPERVISOR_SOCKET", "supervisor", "optional", False, "", "non_empty", (), "", "Unix socket IPC path for out-of-process supervisor"),
+    EnvVarSpec("RA_ONE_SUPERVISOR_GRACE_SECONDS", "supervisor", "config", False, "15", "float", (), "", "Grace period before fail-closed T2/T3 block on unreachable supervisor"),
+    EnvVarSpec("RA_ONE_CANDIDATES_DIR", "evolution", "optional", False, "", "non_empty", (), "", "Shared staging directory for Tier-B candidates"),
+    EnvVarSpec("RA_ONE_RELEASES_DIR", "evolution", "optional", False, "", "non_empty", (), "", "Supervisor-owned immutable releases directory"),
+    EnvVarSpec("RA_ONE_IPC_GID", "supervisor", "optional", False, "", "int", (), "", "Shared Unix group ID for supervisor IPC socket permissions"),
     # Web / Memory / Hardware
     EnvVarSpec("TAVILY_API_KEY", "web", "optional", True, "", "non_empty", (), "tvly-", "Tavily web search degraded to DuckDuckGo/allowed fetch"),
     EnvVarSpec("ALLOW_JINA_SCRAPER", "web", "config", False, "false", "bool", (), "", "Jina reader disabled"),
@@ -75,6 +79,7 @@ ENV_SPECS: tuple[EnvVarSpec, ...] = (
     EnvVarSpec("RA_ONE_ALLOWED_SERIAL_PORTS", "hardware", "optional", False, "", "csv", (), "", "No serial ports allowlisted"),
     EnvVarSpec("RA_ONE_WATCHDOG_TIMEOUT_SECONDS", "hardware", "config", False, "10", "float", (), "", "Watchdog cutoff period"),
     EnvVarSpec("RA_ONE_AUDIT_LOG_PATH", "audit", "config", False, "data/supervisor/audit_chain.jsonl", "non_empty", (), "", "Hash-chained audit log"),
+    EnvVarSpec("RA_ONE_AUDIT_REQUIRE_ANCHOR", "audit", "config", False, "false", "bool", (), "", "Requires supervisor monotonic anchor during audit verification"),
     EnvVarSpec("RA_ONE_WORKSPACES_CONFIG", "workspaces", "config", False, "data/workspaces.json", "non_empty", (), "", "Authorized workspaces registry"),
     EnvVarSpec("RA_ONE_SECURITY_SCOPE_FILE", "security_pack", "config", False, "security_scope.toml", "non_empty", (), "", "Defensive security scope manifest"),
 )
