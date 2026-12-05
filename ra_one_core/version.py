@@ -15,7 +15,7 @@ def get_version() -> str:
         if raw:
             return raw
     env_fallback = os.getenv("RA_ONE_VERSION", "").strip()
-    return env_fallback or "5.0"
+    return env_fallback or "5.4"
 
 
 def read_changelog_top_version(changelog_path: str | Path | None = None) -> str:

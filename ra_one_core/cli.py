@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import contextlib
 import json
 import os
 import re
@@ -19,6 +20,9 @@ from supervisor import (
     SupervisorConfig,
     SupervisorGuard,
     SupervisorIPCClient,
+    compute_tree_sha256,
+    create_promotion_approval_token,
+    create_signed_reset_payload,
     resolve_supervisor_status,
     write_heartbeat,
     write_signed_kill_command,
@@ -106,12 +110,10 @@ async def execute_task_once(
         s = str(raw_conf or "").strip()
         if "=" in s:
             act_name, raw_json = s.split("=", 1)
-            try:
+            with contextlib.suppress(json.JSONDecodeError):
                 parsed_args = json.loads(raw_json)
                 if isinstance(parsed_args, dict):
                     parsed_confirmed_calls.append((act_name.strip(), parsed_args))
-            except json.JSONDecodeError:
-                pass
 
     pol_ctx = PolicyContext.from_env(
         workdir=workdir,
@@ -126,6 +128,51 @@ async def execute_task_once(
     web = WebIntelligenceEngine(knowledge_store=learn_engine.knowledge, allowed_domains=allowed_dom_set)
     rtr = router or HydraRouter()
     mem = memory or EpisodicMemoryStore()
+
+    if ipc_client.configured:
+        allowed_run, deny_reason = sup_guard.check_run_allowed(run_id=resume_run_id or "")
+    else:
+        assert sup is not None
+        sup.check_and_apply_reset()
+        latch = sup.is_kill_latched()
+        if latch is not None:
+            allowed_run = False
+            deny_reason = f"supervisor_killed:{latch.get('reason') or 'kill_latched'}"
+        else:
+            pre_trig = sup.check_triggers(time.time(), idle_without_heartbeat=True)
+            if pre_trig is not None:
+                allowed_run = False
+                deny_reason = f"supervisor_killed:{pre_trig}"
+            else:
+                allowed_run = True
+                deny_reason = ""
+
+    if not allowed_run:
+        deny_id = resume_run_id or ckpt.new_run_id()
+        is_killed = deny_reason.startswith("supervisor_killed:")
+        deny_outcome = "killed" if is_killed else "blocked"
+        deny_lifecycle = "KILLED" if is_killed else "BLOCKED"
+        _emit_jsonl(
+            "error",
+            f"[SUPERVISOR {deny_lifecycle}] Run refused (run 'raone reset' to clear): {deny_reason}",
+            deny_id,
+            jsonl=jsonl,
+        )
+        deny_summary = {
+            "run_id": deny_id,
+            "outcome": deny_outcome,
+            "canonical_outcome": canonical_outcome(deny_outcome, deny_reason),
+            "lifecycle_state": deny_lifecycle,
+            "confidence": "low",
+            "exit_code": OUTCOME_EXIT_CODES[deny_outcome],
+            "iterations": 0,
+            "tokens_used": 0,
+            "cost_usd": 0.0,
+            "halt_reason": deny_reason,
+            "final_response": "",
+        }
+        _emit_jsonl("summary", json.dumps(deny_summary), deny_id, jsonl=jsonl)
+        return deny_summary
 
     if resume_run_id:
         loaded = ckpt.load_checkpoint(resume_run_id)
@@ -211,6 +258,28 @@ async def execute_task_once(
 
     eff_token_budget = int(token_budget if token_budget is not None else os.getenv("RA_ONE_TOKEN_BUDGET", "40000"))
     rtr.register_budget_scope(run_id, max_tokens=eff_token_budget, max_usd=budget_usd)
+    if ipc_client.configured:
+        rtr.set_scope_usage_reporter(
+            run_id,
+            lambda rid, payload: ipc_client.report_gateway_usage(
+                run_id=rid,
+                cost_usd=float(payload.get("cost_usd", 0.0)),
+                tokens_used=int(payload.get("tokens_used", 0)),
+                provider=str(payload.get("provider", "")),
+                model=str(payload.get("model", "")),
+            ),
+        )
+    elif sup is not None:
+        rtr.set_scope_usage_reporter(
+            run_id,
+            lambda rid, payload: sup.record_gateway_usage(
+                run_id=rid,
+                cost_usd=float(payload.get("cost_usd", 0.0)),
+                tokens_used=int(payload.get("tokens_used", 0)),
+                provider=str(payload.get("provider", "")),
+                model=str(payload.get("model", "")),
+            ),
+        )
 
     started_wall = time.time()
     hb_seq = {"n": 0}
@@ -329,10 +398,8 @@ async def execute_task_once(
     finally:
         hb_stop.set()
         if bg_hb_task is not None:
-            try:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
                 await bg_hb_task
-            except Exception:
-                pass
 
     exit_code = ckpt.finish_run(
         run_id=run_id,
@@ -367,13 +434,29 @@ async def run_daemon(
     jsonl: bool = True,
 ) -> int:
     router = HydraRouter()
-    sup = Supervisor(config=SupervisorConfig(state_dir=supervisor_dir))
+    ipc_client = SupervisorIPCClient()
+    sup_guard = SupervisorGuard(ipc_client=ipc_client)
+    sup = None if ipc_client.configured else Supervisor(config=SupervisorConfig(state_dir=supervisor_dir))
     processed = 0
     started = time.time()
+    daemon_seq = 0
     while True:
-        write_heartbeat(state_dir=supervisor_dir, run_id="daemon_idle")
-        if sup.check_triggers(started) is not None:
-            return 4
+        if ipc_client.configured:
+            allowed_run, _ = sup_guard.check_run_allowed("daemon_idle")
+            if not allowed_run:
+                return 4
+            daemon_seq += 1
+            sup_guard.send_heartbeat(run_id="daemon_idle", seq=daemon_seq, step="idle")
+            if sup_guard.check_kill_or_unreachable() is not None:
+                return 4
+        else:
+            assert sup is not None
+            sup.check_and_apply_reset()
+            if sup.is_kill_latched() is not None:
+                return 4
+            if sup.check_triggers(started, idle_without_heartbeat=True) is not None:
+                return 4
+            write_heartbeat(state_dir=supervisor_dir, run_id="daemon_idle")
         pending = router.queue.list_pending(limit=1)
         if pending:
             item = pending[0]
@@ -572,6 +655,18 @@ def build_parser() -> argparse.ArgumentParser:
     sec_p.add_argument("--db-path", default="data/ra_one_checkpoints.db")
     sec_p.add_argument("--json", action="store_true", dest="jsonl")
 
+    apr_p = sub.add_parser(
+        "approve-promotion",
+        help="Mint an HMAC-signed, expiring, single-use operator approval token for a staged Tier-B mutation",
+    )
+    apr_p.add_argument("mutation_id", help="Staged candidate mutation_id (e.g. cand_...)")
+    apr_p.add_argument("--candidates-dir", default="", help="Candidates root directory (defaults to RA_ONE_CANDIDATES_DIR or .raone_releases)")
+    apr_p.add_argument("--target-file", default="", help="Target file relative path (auto-detected from ledger if omitted)")
+    apr_p.add_argument("--candidate-sha256", default="", help="Optional explicit 64-hex candidate tree SHA-256")
+    apr_p.add_argument("--ledger-path", default="data/mutation_ledger.json")
+    apr_p.add_argument("--ttl", type=int, default=300, help="Token TTL in seconds (1..3600)")
+    apr_p.add_argument("--json", action="store_true", dest="jsonl")
+
     return parser
 
 
@@ -730,10 +825,104 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 0
 
     if args.command == "reset":
-        cmd_path = write_signed_reset_command(state_dir=args.supervisor_dir, reason=args.reason)
+        ipc_client = SupervisorIPCClient()
+        ipc_res: Optional[dict[str, Any]] = None
+        local_res: Optional[dict[str, Any]] = None
+        cmd_path = ""
+        if ipc_client.configured:
+            reset_payload = create_signed_reset_payload(reason=args.reason)
+            ipc_res = ipc_client.reset_signed(reset_payload)
+            if ipc_res.get("reachable") is False:
+                cmd_path = write_signed_reset_command(state_dir=args.supervisor_dir, reason=args.reason)
+                sup = Supervisor(config=SupervisorConfig(state_dir=args.supervisor_dir, require_secret=False))
+                local_res = sup.check_and_apply_reset()
+        else:
+            cmd_path = write_signed_reset_command(state_dir=args.supervisor_dir, reason=args.reason)
+            with open(cmd_path, "r", encoding="utf-8") as fh:
+                reset_payload = json.load(fh)
+            sup = Supervisor(config=SupervisorConfig(state_dir=args.supervisor_dir, require_secret=False))
+            local_res = sup.apply_reset_payload(reset_payload)
         rel_mgr = ReleaseManager(releases_root=args.releases_root)
         rollback_res = rel_mgr.rollback_to_last_known_good(quarantine_tainted=True) if rel_mgr.last_known_good_release() else None
-        print(json.dumps({"ok": True, "command": "RESET", "path": cmd_path, "release_rollback": rollback_res}), flush=True)
+        ok_reset = bool(ipc_res.get("ok")) if (ipc_res is not None and ipc_res.get("reachable") is not False) else bool((local_res or {}).get("ok", True))
+        print(
+            json.dumps(
+                {
+                    "ok": ok_reset,
+                    "command": "RESET",
+                    "path": cmd_path,
+                    "ipc_reset": ipc_res,
+                    "local_reset": local_res,
+                    "release_rollback": rollback_res,
+                }
+            ),
+            flush=True,
+        )
+        return 0 if ok_reset else 1
+
+    if args.command == "approve-promotion":
+        mid = str(args.mutation_id or "").strip()
+        if not mid or "/" in mid or "\\" in mid or ".." in mid:
+            _print_output({"ok": False, "error": "Invalid mutation_id"}, bool(args.jsonl))
+            return 1
+        eff_cands = (
+            args.candidates_dir
+            or os.getenv("RA_ONE_CANDIDATES_DIR", "").strip()
+            or ".raone_releases"
+        )
+        cand_root_real = os.path.realpath(os.path.abspath(eff_cands))
+        cand_dir = os.path.realpath(os.path.join(cand_root_real, mid))
+        if os.path.commonpath([cand_root_real, cand_dir]) != cand_root_real:
+            _print_output({"ok": False, "error": "Candidate directory escapes candidates_dir"}, bool(args.jsonl))
+            return 1
+
+        target_file = str(args.target_file or "").strip()
+        cand_sha = str(args.candidate_sha256 or "").strip().lower()
+        if (not target_file or not cand_sha) and os.path.isfile(args.ledger_path):
+            try:
+                rows = json.loads(open(args.ledger_path, "r", encoding="utf-8").read())
+                if isinstance(rows, list):
+                    for row in reversed(rows):
+                        if isinstance(row, dict) and str(row.get("mutation_id") or "") == mid:
+                            if not target_file:
+                                target_file = str(row.get("target_file") or "")
+                            if not cand_sha and os.path.isdir(cand_dir):
+                                cand_sha = compute_tree_sha256(cand_dir)
+                            elif not cand_sha:
+                                cand_sha = str(row.get("candidate_sha256") or "")
+                            break
+            except Exception as exc:
+                _print_output({"ok": False, "error": f"Failed reading mutation ledger: {exc}"}, bool(args.jsonl))
+                return 1
+
+        if not cand_sha and os.path.isdir(cand_dir):
+            cand_sha = compute_tree_sha256(cand_dir)
+        if not target_file or not cand_sha:
+            _print_output(
+                {
+                    "ok": False,
+                    "error": "Could not resolve target_file or candidate_sha256; pass --target-file and --candidates-dir.",
+                },
+                bool(args.jsonl),
+            )
+            return 1
+
+        ttl = max(1, min(3600, int(args.ttl)))
+        try:
+            tok_res = create_promotion_approval_token(
+                mutation_id=mid,
+                target_file=target_file,
+                candidate_sha256=cand_sha,
+                ttl_seconds=ttl,
+            )
+        except Exception as exc:
+            _print_output({"ok": False, "error": str(exc)}, bool(args.jsonl))
+            return 1
+
+        if args.jsonl:
+            print(json.dumps(tok_res), flush=True)
+        else:
+            print(tok_res["approval_token"], flush=True)
         return 0
 
     if args.command == "init":

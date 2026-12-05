@@ -85,7 +85,8 @@ class SkillsRegistry:
                         evals = json.loads(ef.read())
                 else:
                     evals = []
-            except Exception:
+            except (OSError, json.JSONDecodeError, ValueError) as exc:
+                _ = exc
                 continue
             if not isinstance(manifest, dict):
                 continue

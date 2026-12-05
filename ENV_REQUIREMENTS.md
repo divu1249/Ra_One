@@ -18,6 +18,7 @@ Run `python3 raone.py env init` to generate a mode-`0600` `.env` template, and `
 | `RA_ONE_API_TOKEN` | Required (HTTP Server) | Non-empty secret string (`>=16` chars recommended) | HTTP `/chat`, `/status`, `/metrics`, `/queue` fail closed (`401`); CLI offline mode still works (`exit 3` on `env check`) |
 | `RA_ONE_SANDBOX_SECRET` | Required when `RA_ONE_SANDBOX_BACKEND=remote` | High-entropy secret (`!= RA_ONE_API_TOKEN`) | Remote `sandbox_runner` refuses to start and sandbox execution fails closed |
 | `RA_ONE_SUPERVISOR_SECRET` | Required when `RA_ONE_SUPERVISOR_REQUIRED=true` | High-entropy HMAC secret (`>=16` chars) | Signed `kill`/`reset` verification & supervisor startup fail closed unless explicitly disabled for local dev |
+| `RA_ONE_PROMOTION_SECRET` | Required when `ALLOW_LIVE_MUTATIONS=true` (supervisor/operator host only) | High-entropy HMAC secret (`!= RA_ONE_API_TOKEN`, never given to `ra_one_matrix`) | Tier-B release promotions fail closed (`raone approve-promotion` signs single-use expiring tokens) |
 | `RA_ONE_SUPERVISOR_REQUIRED` | Security toggle | `true` (`true`/`false`) | Defaults to `true` (strict signed command verification) |
 | `RA_ONE_WATCHDOG_SECRET` | Required when `RA_ONE_ALLOW_HARDWARE=true` | High-entropy HMAC secret | Hardware watchdog pulses & ESP32 replay protection degrade/fail closed |
 | `RA_ONE_APPROVAL_SECRET` | Required when `ALLOW_LIVE_MUTATIONS=true` or `RA_ONE_REQUIRE_PERSISTENT_APPROVAL_SECRET=true` | High-entropy HMAC secret | Durable approvals across restarts fail; live mutations blocked (`D9`) |
@@ -72,8 +73,10 @@ Run `python3 raone.py env init` to generate a mode-`0600` `.env` template, and `
 | `RA_ONE_CONFIRMATION_TTL_SECONDS` | Policy | `300` | Expiry window for single-use `(action, args_hash)` confirmations |
 | `RA_ONE_HEARTBEAT_INTERVAL_SECONDS` | Supervisor | `5` | Background heartbeat period (`< lease/3`) |
 | `RA_ONE_SUPERVISOR_SOCKET` | Supervisor IPC | `""` (e.g. `/run/raone/supervisor.sock`) | Unix socket path for out-of-process supervisor |
+| `RA_ONE_SUPERVISOR_PROMOTION_CONFIG` | Supervisor Promotion | `""` (e.g. `/etc/raone/supervisor/promotion_policy.json`) | Supervisor-owned promotion policy JSON (mandatory test/canary/sandbox settings) |
 | `RA_ONE_SUPERVISOR_GRACE_SECONDS` | Supervisor IPC | `15` | Grace window before unreachable supervisor causes fail-closed T2/T3 denial & `BLOCKED` transition |
 | `RA_ONE_IPC_GID` | Supervisor IPC | `10100` (optional int) | Shared Unix group ID applied (`chmod 0660`) on supervisor IPC socket |
+| `RA_ONE_AGENT_UID` | Supervisor Kill | `""` (`10001` in Docker) | Optional agent UID scanned via `/proc` during enforced `SIGKILL` |
 | `RA_ONE_CANDIDATES_DIR` | Evolution | `""` (e.g. `/var/lib/raone/candidates`) | Shared staging directory for Tier-B candidates verified by supervisor IPC |
 | `RA_ONE_RELEASES_DIR` | Evolution | `""` (e.g. `/var/lib/raone/releases`) | Supervisor-owned immutable release trees & `current` / `last_known_good` symlinks |
 | `RA_ONE_ALLOW_HARDWARE` | Hardware | `false` | `false` denies GPIO/Serial hardware actuators |

@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import hashlib
 import html
 import ipaddress
@@ -51,7 +52,7 @@ BLOCKED_HOSTNAMES = {
     "localhost.localdomain",
     "metadata.google.internal",
     "metadata",
-    "0.0.0.0",
+    "0.0.0.0",  # noqa: S104  # nosec B104 - SSRF destination denylist, not a bind address
     "::1",
     "::",
 }
@@ -82,10 +83,8 @@ def parse_ip_literal(hostname: str) -> Optional[ipaddress.IPv4Address | ipaddres
     clean = hostname.strip().strip("[]").split("%", 1)[0]
     if not clean:
         return None
-    try:
+    with contextlib.suppress(ValueError):
         return ipaddress.ip_address(clean)
-    except ValueError:
-        pass
 
     # Decimal or hex single-integer IPv4 literal (e.g. 2130706433, 0x7f000001)
     if re.fullmatch(r"0x[0-9a-fA-F]+", clean):
@@ -527,7 +526,7 @@ class WebIntelligenceEngine:
                 results = []
 
         if not results and httpx is not None:
-            try:
+            with contextlib.suppress(Exception):
                 ddg_url = f"https://html.duckduckgo.com/html/?q={quote_plus(clean_query)}"
                 status, _ctype, body = await self._fetch_limited_bytes(ddg_url)
                 if status == 200 and body:
@@ -546,12 +545,10 @@ class WebIntelligenceEngine:
                         ok, _, _ = await validate_public_url_async(href, resolve_dns=False)
                         if ok and title:
                             results.append(SearchResult(title=title, url=href, snippet=snippet))
-            except Exception:
-                pass
 
         tavily_key = os.getenv("TAVILY_API_KEY", "").strip()
         if not results and tavily_key and httpx is not None:
-            try:
+            with contextlib.suppress(Exception):
                 async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT_SECONDS) as client:
                     resp = await client.post(
                         "https://api.tavily.com/search",
@@ -574,8 +571,6 @@ class WebIntelligenceEngine:
                                         snippet=str(item.get("content") or ""),
                                     )
                                 )
-            except Exception:
-                pass
 
         if on_telemetry:
             await on_telemetry("telemetry", f"[WEB] Search yielded {len(results)} public result(s).")

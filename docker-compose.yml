@@ -21,7 +21,7 @@ services:
     user: "10002:10002"
     group_add:
       - "10100"
-    pid: "service:ra_one_matrix"
+    init: true
     read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=32m
@@ -43,10 +43,15 @@ services:
     environment:
       - RA_ONE_SUPERVISOR_REQUIRED=${RA_ONE_SUPERVISOR_REQUIRED:-true}
       - RA_ONE_SUPERVISOR_SECRET=${RA_ONE_SUPERVISOR_SECRET:-}
+      - RA_ONE_PROMOTION_SECRET=${RA_ONE_PROMOTION_SECRET:-}
       - RA_ONE_WATCHDOG_SECRET=${RA_ONE_WATCHDOG_SECRET:-}
       - RA_ONE_APPROVAL_SECRET=${RA_ONE_APPROVAL_SECRET:-}
       - RA_ONE_SUPERVISOR_SOCKET=/run/raone/supervisor.sock
+      - RA_ONE_SUPERVISOR_PROMOTION_CONFIG=/etc/raone/supervisor/promotion_policy.json
+      - RA_ONE_SANDBOX_URL=${RA_ONE_SANDBOX_URL:-http://sandbox_runner:8090/execute}
+      - RA_ONE_SANDBOX_SECRET=${RA_ONE_SANDBOX_SECRET:-}
       - RA_ONE_IPC_GID=10100
+      - RA_ONE_AGENT_UID=10001
       - RA_ONE_CANDIDATES_DIR=/var/lib/raone/candidates
       - HYDRA_DEADLINE_SECONDS=${HYDRA_DEADLINE_SECONDS:-45}
       - SANDBOX_TIMEOUT_SECONDS=${SANDBOX_TIMEOUT_SECONDS:-10}
@@ -60,6 +65,7 @@ services:
     container_name: ra_one_sandbox_runner
     command: ["python", "sandbox_runner.py"]
     user: "65534:65534"
+    init: true
     read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=64m
@@ -92,6 +98,7 @@ services:
     user: "10001:10001"
     group_add:
       - "10100"
+    pid: "service:supervisor"
     depends_on:
       sandbox_runner:
         condition: service_healthy

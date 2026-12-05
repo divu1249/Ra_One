@@ -22,4 +22,4 @@ ignore = [
 ]
 
 [lint.per-file-ignores]
-"ra_one_core/tests/*.py" = ["S105", "S106", "S108", "S110", "S112", "S311", "E402", "B017"]
+"ra_one_core/tests/*.py" = ["S103", "S105", "S106", "S108", "S110", "S112", "S311", "E402", "B017"]

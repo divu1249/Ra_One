@@ -31,8 +31,10 @@ from supervisor import (  # noqa: E402
     SupervisorGuard,
     SupervisorIPCClient,
     SupervisorIPCServer,
+    create_promotion_approval_token,
     resolve_supervisor_status,
 )
+from test_v51_promotion_security import _SandboxRunnerThread  # noqa: E402
 from tools_policy import PolicyContext, PolicyEngine  # noqa: E402
 from version import __version__, read_changelog_top_version  # noqa: E402
 
@@ -159,10 +161,27 @@ class Version50StabilizeAndProveTests(unittest.TestCase):
     def test_r2_docker_and_compose_hardening_configuration(self) -> None:
         dockerfile_txt = Path(CORE_DIR, "Dockerfile").read_text(encoding="utf-8")
         compose_txt = Path(REPO_ROOT, "docker-compose.yml").read_text(encoding="utf-8")
-        for needle in ("10100", "raoneipc", "10001", "10002", "/var/lib/raone/candidates", "/var/lib/raone/releases"):
+        for needle in (
+            "10100",
+            "raoneipc",
+            "10001",
+            "10002",
+            "tini",
+            "/etc/raone/supervisor/promotion_policy.json",
+            "/var/lib/raone/candidates",
+            "/var/lib/raone/releases",
+        ):
             self.assertIn(needle, dockerfile_txt)
-        for needle in ('pid: "service:ra_one_matrix"', "KILL", "ra_one_candidates", "RA_ONE_SUPERVISOR_GRACE_SECONDS"):
+        for needle in (
+            'pid: "service:supervisor"',
+            "init: true",
+            "RA_ONE_AGENT_UID=10001",
+            "KILL",
+            "ra_one_candidates",
+            "RA_ONE_SUPERVISOR_GRACE_SECONDS",
+        ):
             self.assertIn(needle, compose_txt)
+        self.assertNotIn('pid: "service:ra_one_matrix"', compose_txt)
 
     def test_r3_real_sigkill_of_sigterm_ignoring_child_and_fail_closed_guard(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -325,69 +344,103 @@ class Version50StabilizeAndProveTests(unittest.TestCase):
     def test_r8_tier_b_ipc_promotion_and_auto_revert_through_supervisor(self) -> None:
         os.environ["ALLOW_LIVE_MUTATIONS"] = "true"
         os.environ["RA_ONE_APPROVAL_SECRET"] = "r8-approval-secret-32-bytes!"
+        os.environ["RA_ONE_SANDBOX_SECRET"] = "r8-sandbox-secret-32-bytes!"
+        os.environ["RA_ONE_PROMOTION_SECRET"] = "r8-promotion-secret-32-bytes!"
 
-        with tempfile.TemporaryDirectory() as tmp:
-            ws = os.path.join(tmp, "ws")
-            cands = os.path.join(tmp, "candidates")
-            rels = os.path.join(tmp, "releases")
-            sup_dir = os.path.join(tmp, "sup")
-            sock_path = os.path.join(tmp, "sup.sock")
-            os.makedirs(ws, exist_ok=True)
-            with open(os.path.join(ws, "schemas.py"), "w", encoding="utf-8") as fh:
-                fh.write("SCHEMA_VER = 1\n")
+        runner = _SandboxRunnerThread(os.environ["RA_ONE_SANDBOX_SECRET"])
+        runner.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                ws = os.path.join(tmp, "ws")
+                cands = os.path.join(tmp, "candidates")
+                rels = os.path.join(tmp, "releases")
+                sup_dir = os.path.join(tmp, "sup")
+                sock_path = os.path.join(tmp, "sup.sock")
+                os.makedirs(ws, exist_ok=True)
+                with open(os.path.join(ws, "schemas.py"), "w", encoding="utf-8") as fh:
+                    fh.write("SCHEMA_VER = 1\n")
 
-            rel_mgr = ReleaseManager(releases_root=rels)
-            rel_mgr.register_baseline(ws, release_name="v1_base")
-            base_release = rel_mgr.current_release()
+                rel_mgr = ReleaseManager(releases_root=rels)
+                rel_mgr.register_baseline(ws, release_name="v1_base")
+                base_release = rel_mgr.current_release()
 
-            sup = Supervisor(
-                config=SupervisorConfig(state_dir=sup_dir, candidates_root=cands, supervisor_secret=b"r8-sup-secret-32"),
-                release_manager=rel_mgr,
-            )
-            srv = SupervisorIPCServer(sock_path, sup.handle_ipc_request, allowed_uids=(os.getuid(),))
-            srv.start()
-            try:
-                client = SupervisorIPCClient(socket_path=sock_path)
-                mut = MutationEngine(base_dir=ws)
-
-                # 1. Healthy candidate promoted strictly over Supervisor IPC
-                pol_ctx_1 = PolicyContext(workdir=ws, allow_live_mutations=True)
-                good_code = "SCHEMA_VER = 2\n"
-                from mutation_engine import _sha256_text
-
-                pol_ctx_1.confirm_call("promote_tier_b", {"target_file": "schemas.py", "code_sha256": _sha256_text(good_code)})
-                prom_ok = mut.promote_tier_b_e2e(
-                    "schemas.py",
-                    good_code,
-                    candidates_root=cands,
-                    canary_code="assert True\n",
-                    ipc_client=client,
-                    policy_context=pol_ctx_1,
-                    post_flip_check_code="import schemas; assert schemas.SCHEMA_VER == 2",
+                sup = Supervisor(
+                    config=SupervisorConfig(
+                        state_dir=sup_dir,
+                        candidates_root=cands,
+                        supervisor_secret=b"r8-sup-secret-32",
+                        promotion_sandbox_url=runner.url,
+                        promotion_sandbox_secret=os.environ["RA_ONE_SANDBOX_SECRET"],
+                        promotion_secret=os.environ["RA_ONE_PROMOTION_SECRET"].encode("utf-8"),
+                        promotion_test_code="import schemas\nassert hasattr(schemas, 'SCHEMA_VER')\n",
+                        promotion_canary_code="import schemas\nassert isinstance(schemas.SCHEMA_VER, int)\n",
+                        promotion_post_flip_code="import schemas\nassert schemas.SCHEMA_VER == 2\n",
+                    ),
+                    release_manager=rel_mgr,
                 )
-                self.assertTrue(prom_ok["ok"], prom_ok)
-                self.assertFalse(prom_ok["reverted"])
-                v2_release = rel_mgr.current_release()
-                self.assertNotEqual(v2_release, base_release)
+                srv = SupervisorIPCServer(sock_path, sup.handle_ipc_request, allowed_uids=(os.getuid(),))
+                srv.start()
+                try:
+                    client = SupervisorIPCClient(socket_path=sock_path)
+                    mut = MutationEngine(base_dir=ws)
 
-                # 2. Broken candidate fails post-flip health check -> Supervisor auto-reverts to v2_release!
-                bad_code = "SCHEMA_VER = 999\n"
-                pol_ctx_2 = PolicyContext(workdir=ws, allow_live_mutations=True)
-                pol_ctx_2.confirm_call("promote_tier_b", {"target_file": "schemas.py", "code_sha256": _sha256_text(bad_code)})
-                prom_bad = mut.promote_tier_b_e2e(
-                    "schemas.py",
-                    bad_code,
-                    candidates_root=cands,
-                    ipc_client=client,
-                    policy_context=pol_ctx_2,
-                    post_flip_check_code="import schemas; assert schemas.SCHEMA_VER == 2",
-                )
-                self.assertFalse(prom_bad["ok"])
-                self.assertTrue(prom_bad["reverted"])
-                self.assertEqual(rel_mgr.current_release(), v2_release)
-                self.assertTrue(sup.audit_logger.verify_chain()["ok"])
-            finally:
-                srv.stop()
+                    # 1. Healthy candidate staged -> operator approves -> promoted strictly over Supervisor IPC
+                    pol_ctx_1 = PolicyContext(workdir=ws, allow_live_mutations=True)
+                    good_code = "SCHEMA_VER = 2\n"
+                    from mutation_engine import _sha256_text
+
+                    staged_ok = mut.stage_tier_b_candidate("schemas.py", good_code, candidates_root=cands)
+                    self.assertTrue(staged_ok["ok"], staged_ok)
+                    tok_ok = create_promotion_approval_token(
+                        mutation_id=staged_ok["mutation_id"],
+                        target_file="schemas.py",
+                        candidate_sha256=staged_ok["candidate_sha256"],
+                        secret=os.environ["RA_ONE_PROMOTION_SECRET"].encode("utf-8"),
+                    )["approval_token"]
+                    pol_ctx_1.confirm_call("promote_tier_b", {"target_file": "schemas.py", "code_sha256": _sha256_text(good_code)})
+                    prom_ok = mut.promote_tier_b_e2e(
+                        "schemas.py",
+                        good_code,
+                        candidates_root=cands,
+                        ipc_client=client,
+                        policy_context=pol_ctx_1,
+                        approval_token=tok_ok,
+                        staged_result=staged_ok,
+                    )
+                    self.assertTrue(prom_ok["ok"], prom_ok)
+                    self.assertFalse(prom_ok["reverted"])
+                    v2_release = rel_mgr.current_release()
+                    self.assertNotEqual(v2_release, base_release)
+
+                    # 2. Broken candidate fails supervisor post-flip check in sandbox_runner -> auto-reverts to v2_release!
+                    bad_code = "SCHEMA_VER = 999\n"
+                    staged_bad = mut.stage_tier_b_candidate("schemas.py", bad_code, candidates_root=cands)
+                    self.assertTrue(staged_bad["ok"], staged_bad)
+                    tok_bad = create_promotion_approval_token(
+                        mutation_id=staged_bad["mutation_id"],
+                        target_file="schemas.py",
+                        candidate_sha256=staged_bad["candidate_sha256"],
+                        secret=os.environ["RA_ONE_PROMOTION_SECRET"].encode("utf-8"),
+                    )["approval_token"]
+                    pol_ctx_2 = PolicyContext(workdir=ws, allow_live_mutations=True)
+                    pol_ctx_2.confirm_call("promote_tier_b", {"target_file": "schemas.py", "code_sha256": _sha256_text(bad_code)})
+                    prom_bad = mut.promote_tier_b_e2e(
+                        "schemas.py",
+                        bad_code,
+                        candidates_root=cands,
+                        ipc_client=client,
+                        policy_context=pol_ctx_2,
+                        approval_token=tok_bad,
+                        staged_result=staged_bad,
+                    )
+                    self.assertFalse(prom_bad["ok"])
+                    self.assertTrue(prom_bad["reverted"])
+                    self.assertEqual(rel_mgr.current_release(), v2_release)
+                    self.assertTrue(sup.audit_logger.verify_chain()["ok"])
+                finally:
+                    srv.stop()
+        finally:
+            runner.stop()
 
     def test_r9_adversarial_security_pack_evasion_and_t3_confirmation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

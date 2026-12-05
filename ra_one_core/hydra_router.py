@@ -5,8 +5,8 @@ import email.utils
 import json
 import logging
 import os
-import random
 import re
+import secrets
 import sqlite3
 import time
 from abc import ABC, abstractmethod
@@ -47,6 +47,25 @@ class TruncatedOutputError(RuntimeError):
 
 class RequestLevelError(RuntimeError):
     """Raised on non-auth HTTP 400 client/schema errors (should not penalize provider health)."""
+
+    def __init__(self, message: str, *, status_code: Optional[int] = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+class ProviderHTTPStatusError(RuntimeError):
+    """Raised on provider HTTP rate-limit, transient, or endpoint status errors."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: Optional[int] = None,
+        retry_after: Optional[float] = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.retry_after = retry_after
 
 
 class ProviderAuthError(RuntimeError):
@@ -312,17 +331,15 @@ def parse_retry_after_seconds(headers: httpx.Headers | dict[str, str]) -> Option
             break
     if not raw:
         return None
-    try:
+    with contextlib.suppress(ValueError):
         secs = float(raw)
         if secs >= 0:
             return min(300.0, secs)
-    except ValueError:
-        pass
     try:
         dt = email.utils.parsedate_to_datetime(raw)
         delta = dt.timestamp() - time.time()
         return max(0.0, min(300.0, delta))
-    except Exception:
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -479,6 +496,7 @@ class HydraRouter:
         self.gateway_tokens_used: int = 0
         self.gateway_cost_usd: float = 0.0
         self._scope_budgets: dict[str, dict[str, Any]] = {}
+        self._usage_reporters: dict[str, list[Any]] = {}
         self.skill_costs = SkillCostTracker()
 
     def _resolve_secret(self, cfg: ProviderConfig) -> str:
@@ -503,10 +521,8 @@ class HydraRouter:
         env_name = f"HYDRA_DAILY_CAP_{provider_name.strip().upper()}"
         raw = os.getenv(env_name, "").strip()
         if raw:
-            try:
+            with contextlib.suppress(ValueError):
                 return max(0, int(raw))
-            except ValueError:
-                pass
         return max(0, int(os.getenv("HYDRA_DAILY_CAP", str(self.provider_daily_cap))))
 
     def _is_configured(self, cfg: ProviderConfig) -> bool:
@@ -648,14 +664,12 @@ class HydraRouter:
         lower = raw_text.lower()
         if "quota_exceeded" in lower:
             return True
-        try:
+        with contextlib.suppress(json.JSONDecodeError, TypeError, ValueError):
             parsed = json.loads(raw_text)
             if isinstance(parsed, dict):
                 err = parsed.get("error")
                 if isinstance(err, dict) and str(err.get("code", "")).lower() == "quota_exceeded":
                     return True
-        except Exception:
-            pass
         return False
 
     def _record_success(
@@ -729,12 +743,37 @@ class HydraRouter:
                 f"Gateway USD budget exhausted for scope '{scope_id}' (${rec['cost_usd']:.4f}/${rec['max_usd']:.4f})."
             )
 
-    def _record_scope_usage(self, scope_id: Optional[str], tokens: int, cost_usd: float) -> None:
+    def set_scope_usage_reporter(self, scope_id: str, reporter: Any) -> None:
+        if not scope_id or reporter is None:
+            return
+        self._usage_reporters.setdefault(scope_id, []).append(reporter)
+
+    def _record_scope_usage(
+        self,
+        scope_id: Optional[str],
+        tokens: int,
+        cost_usd: float,
+        *,
+        provider: str = "",
+        model: str = "",
+    ) -> None:
         if not scope_id or scope_id not in self._scope_budgets:
             return
         rec = self._scope_budgets[scope_id]
         rec["tokens_used"] = int(rec["tokens_used"]) + max(0, int(tokens))
         rec["cost_usd"] = round(float(rec["cost_usd"]) + max(0.0, float(cost_usd)), 6)
+        for cb in list(self._usage_reporters.get(scope_id, ())):
+            with contextlib.suppress(Exception):
+                cb(
+                    scope_id,
+                    {
+                        "run_id": scope_id,
+                        "tokens_used": int(rec["tokens_used"]),
+                        "cost_usd": float(rec["cost_usd"]),
+                        "provider": provider,
+                        "model": model,
+                    },
+                )
 
     def classify_failure(self, exc: Exception, status_code: Optional[int] = None) -> str:
         if isinstance(exc, TruncatedOutputError):
@@ -784,13 +823,14 @@ class HydraRouter:
             st.last_error = f"Billing/credits exhausted (402): {str(exc)[:140]}"
             return "billing_exhausted (1800s cooldown)"
 
+        rng = secrets.SystemRandom()
         if category == "rate_limit":
-            backoff = min(120.0, (2.0 ** min(st.fail_streak, 6)) + random.uniform(0.25, 1.5))
+            backoff = min(120.0, (2.0 ** min(st.fail_streak, 6)) + rng.uniform(0.25, 1.5))
             cooldown = max(retry_after or 0.0, backoff)
             st.cooldown_until = now + cooldown
             return f"rate_limit ({cooldown:.1f}s cooldown)"
 
-        backoff = min(60.0, (1.5 * (2.0 ** min(st.fail_streak - 1, 5))) + random.uniform(0.15, 0.85))
+        backoff = min(60.0, (1.5 * (2.0 ** min(st.fail_streak - 1, 5))) + rng.uniform(0.15, 0.85))
         st.cooldown_until = now + backoff
         return f"transient ({backoff:.1f}s cooldown)"
 
@@ -1058,18 +1098,15 @@ class HydraRouter:
                 raise BillingExhaustedError(f"HTTP 402: {resp.text[:200]}")
             if resp.status_code == 429:
                 retry_after = parse_retry_after_seconds(resp.headers)
-                err = RuntimeError(f"HTTP 429: {resp.text[:200]}")
-                setattr(err, "status_code", 429)
-                setattr(err, "retry_after", retry_after)
-                raise err
+                raise ProviderHTTPStatusError(
+                    f"HTTP 429: {resp.text[:200]}",
+                    status_code=429,
+                    retry_after=retry_after,
+                )
             if 400 <= resp.status_code < 500:
-                err = RequestLevelError(f"HTTP {resp.status_code}: {resp.text[:200]}")
-                setattr(err, "status_code", resp.status_code)
-                raise err
+                raise RequestLevelError(f"HTTP {resp.status_code}: {resp.text[:200]}", status_code=resp.status_code)
             if resp.status_code >= 500:
-                err = RuntimeError(f"HTTP {resp.status_code}: {resp.text[:200]}")
-                setattr(err, "status_code", resp.status_code)
-                raise err
+                raise ProviderHTTPStatusError(f"HTTP {resp.status_code}: {resp.text[:200]}", status_code=resp.status_code)
 
             data = resp.json()
             candidates = data.get("candidates") or []
@@ -1158,24 +1195,22 @@ class HydraRouter:
                     await asyncio.sleep(self.freellmapi_cold_start_delay)
                     continue
 
-                err = RuntimeError(f"HTTP {resp.status_code} {'HTML' if html_body else 'transient'} response from FreeLLMAPI: {snippet}")
-                setattr(err, "status_code", resp.status_code)
-                raise err
+                raise ProviderHTTPStatusError(
+                    f"HTTP {resp.status_code} {'HTML' if html_body else 'transient'} response from FreeLLMAPI: {snippet}",
+                    status_code=resp.status_code,
+                )
 
             if resp.status_code == 429 or self._is_quota_exceeded_body(raw_body):
-                err = RuntimeError(f"HTTP {resp.status_code}: {snippet}")
-                setattr(err, "status_code", 429)
-                setattr(err, "retry_after", parse_retry_after_seconds(resp.headers))
-                raise err
+                raise ProviderHTTPStatusError(
+                    f"HTTP {resp.status_code}: {snippet}",
+                    status_code=429,
+                    retry_after=parse_retry_after_seconds(resp.headers),
+                )
 
             if 400 <= resp.status_code < 500:
-                err = RequestLevelError(f"HTTP {resp.status_code}: {snippet}")
-                setattr(err, "status_code", resp.status_code)
-                raise err
+                raise RequestLevelError(f"HTTP {resp.status_code}: {snippet}", status_code=resp.status_code)
             if resp.status_code >= 500:
-                err = RuntimeError(f"HTTP {resp.status_code}: {snippet}")
-                setattr(err, "status_code", resp.status_code)
-                raise err
+                raise ProviderHTTPStatusError(f"HTTP {resp.status_code}: {snippet}", status_code=resp.status_code)
 
             routed_via = resp.headers.get("x-routed-via")
             fallback_attempts = resp.headers.get("x-fallback-attempts")
@@ -1264,26 +1299,25 @@ class HydraRouter:
                     raise BillingExhaustedError(f"HTTP 402: {resp.text[:200]}")
 
                 if resp.status_code == 429:
-                    err = RuntimeError(f"HTTP 429: {resp.text[:200]}")
-                    setattr(err, "status_code", 429)
-                    setattr(err, "retry_after", parse_retry_after_seconds(resp.headers))
+                    err = ProviderHTTPStatusError(
+                        f"HTTP 429: {resp.text[:200]}",
+                        status_code=429,
+                        retry_after=parse_retry_after_seconds(resp.headers),
+                    )
                     last_exc = err
                     if cfg.name == "groq":
                         break
                     raise err
 
                 if resp.status_code == 404 or resp.status_code >= 500 or (resp.status_code == 400 and "terms" in resp.text.lower()):
-                    err = RuntimeError(f"HTTP {resp.status_code}: {resp.text[:200]}")
-                    setattr(err, "status_code", resp.status_code)
+                    err = ProviderHTTPStatusError(f"HTTP {resp.status_code}: {resp.text[:200]}", status_code=resp.status_code)
                     last_exc = err
                     if cfg.name == "groq":
                         break
                     raise err
 
                 if 400 <= resp.status_code < 500:
-                    err = RequestLevelError(f"HTTP {resp.status_code}: {resp.text[:200]}")
-                    setattr(err, "status_code", resp.status_code)
-                    raise err
+                    raise RequestLevelError(f"HTTP {resp.status_code}: {resp.text[:200]}", status_code=resp.status_code)
 
                 data = resp.json()
                 choices = data.get("choices") or []
@@ -1467,7 +1501,13 @@ class HydraRouter:
                     tokens=tokens,
                     cost_usd=cost_est,
                 )
-                self._record_scope_usage(budget_scope_id, tokens, cost_est)
+                self._record_scope_usage(
+                    budget_scope_id,
+                    tokens,
+                    cost_est,
+                    provider=cfg.name,
+                    model=used_model,
+                )
 
                 if on_telemetry:
                     if cfg.kind == "freellmapi" and routed_via:

@@ -12,6 +12,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.background import BackgroundTask
 
 from agent_graph import AgentState, build_agent_graph
+from audit_log import AuditLogger
 from checkpoint_store import CheckpointStore
 from hydra_router import HydraRouter, RequestLevelError
 from learning_engine import LearningEngine
@@ -146,6 +147,7 @@ def create_app() -> FastAPI:
     tool_registry = ToolRegistry()
     policy_engine = PolicyEngine(registry=tool_registry)
     supervisor_ipc = SupervisorIPCClient()
+    audit_logger = AuditLogger(ipc_client=supervisor_ipc if supervisor_ipc.configured else None)
 
     config_warnings = validate_startup_config()
     for warning_msg in config_warnings:
@@ -159,9 +161,28 @@ def create_app() -> FastAPI:
     application.state.checkpoint_store = checkpoint_store
     application.state.policy_engine = policy_engine
     application.state.supervisor_ipc = supervisor_ipc
+    application.state.audit_logger = audit_logger
     application.state.rate_limiter = rate_limiter
     application.state.chat_limiter = chat_limiter
     application.state.config_warnings = config_warnings
+
+    def _emit_security_audit(
+        event_type: str,
+        actor: str,
+        action_name: str,
+        details: dict[str, Any],
+        outcome: str = "ok",
+    ) -> None:
+        try:
+            audit_logger.append(
+                event_type=event_type,
+                actor=actor,
+                action=action_name,
+                details=details,
+                outcome=outcome,
+            )
+        except Exception as exc:
+            logger.debug("Security audit append failed: %s", exc)
 
     async def enforce_rate_limit(request: Request) -> None:
         client_ip = resolve_client_ip(
@@ -171,6 +192,14 @@ def create_app() -> FastAPI:
         )
         allowed, retry_after = rate_limiter.check(client_ip)
         if not allowed:
+            await asyncio.to_thread(
+                _emit_security_audit,
+                "auth",
+                "api_rate_limiter",
+                str(request.url.path),
+                {"client_ip": client_ip, "retry_after": retry_after},
+                "rate_limited",
+            )
             raise HTTPException(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                 detail="Rate limit exceeded.",
@@ -183,6 +212,14 @@ def create_app() -> FastAPI:
     ) -> None:
         await enforce_rate_limit(request)
         if not verify_bearer_token(authorization, _get_api_token()):
+            await asyncio.to_thread(
+                _emit_security_audit,
+                "auth",
+                "api_auth",
+                str(request.url.path),
+                {"method": request.method},
+                "denied",
+            )
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Unauthorized: valid Bearer token required.",
@@ -275,14 +312,22 @@ def create_app() -> FastAPI:
                         effective_code = parsed["verify_code"]
                     if not effective_passed and isinstance(parsed.get("verifier_passed"), bool):
                         effective_passed = parsed["verifier_passed"]
-        except Exception:
-            pass
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+            logging.getLogger("ra_one.api").debug("Optional /knowledge/promote JSON body ignored: %s", exc)
         res = await asyncio.to_thread(
             learning_engine.knowledge.promote_rule,
             rule_id,
             effective_passed,
             "",
             effective_code,
+        )
+        await asyncio.to_thread(
+            _emit_security_audit,
+            "security",
+            "api_knowledge",
+            f"promote_rule:{rule_id}",
+            {"ok": bool(res.get("ok")), "verifier_passed": effective_passed},
+            "ok" if res.get("ok") else "denied",
         )
         if not res.get("ok"):
             raise HTTPException(status_code=400, detail=str(res.get("error", "Promotion denied")))
@@ -353,6 +398,14 @@ def create_app() -> FastAPI:
             result = await asyncio.to_thread(mutation_engine.rollback_latest)
         except LedgerCorruptError as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
+        await asyncio.to_thread(
+            _emit_security_audit,
+            "mutation",
+            "api_mutations",
+            "rollback_latest",
+            {"ok": bool(result.get("ok")), "target_file": result.get("target_file")},
+            "ok" if result.get("ok") else "error",
+        )
         if not result.get("ok"):
             raise HTTPException(status_code=404, detail=str(result.get("error", "No rollback available.")))
         return result
@@ -360,6 +413,14 @@ def create_app() -> FastAPI:
     @application.post("/mutations/{mutation_id}/apply", dependencies=[Depends(require_auth)])
     async def apply_staged_mutation(mutation_id: str):
         if not mutation_engine.is_live_mutations_enabled():
+            await asyncio.to_thread(
+                _emit_security_audit,
+                "mutation",
+                "api_mutations",
+                f"apply:{mutation_id}",
+                {"reason": "ALLOW_LIVE_MUTATIONS=false"},
+                "denied",
+            )
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Live mutations are disabled (ALLOW_LIVE_MUTATIONS=false).",
@@ -373,6 +434,14 @@ def create_app() -> FastAPI:
         if not rec:
             raise HTTPException(status_code=404, detail=f"Mutation '{mutation_id}' not found.")
         if rec.get("critic_approved") is not True:
+            await asyncio.to_thread(
+                _emit_security_audit,
+                "mutation",
+                "api_mutations",
+                f"apply:{mutation_id}",
+                {"reason": "missing_critic_approval"},
+                "denied",
+            )
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Staged mutation lacks verified Critic approval.",
@@ -382,6 +451,14 @@ def create_app() -> FastAPI:
             mutation_id,
             True,
             rec.get("code_sha256"),
+        )
+        await asyncio.to_thread(
+            _emit_security_audit,
+            "mutation",
+            "api_mutations",
+            f"apply:{mutation_id}",
+            {"ok": bool(result.get("ok")), "target_file": rec.get("target_file")},
+            "ok" if result.get("ok") else "error",
         )
         if not result.get("ok"):
             raise HTTPException(status_code=400, detail=str(result.get("error", "Failed to apply mutation.")))
@@ -393,6 +470,14 @@ def create_app() -> FastAPI:
             result = await asyncio.to_thread(mutation_engine.rollback_mutation, mutation_id)
         except LedgerCorruptError as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
+        await asyncio.to_thread(
+            _emit_security_audit,
+            "mutation",
+            "api_mutations",
+            f"rollback:{mutation_id}",
+            {"ok": bool(result.get("ok"))},
+            "ok" if result.get("ok") else "error",
+        )
         if not result.get("ok"):
             err = str(result.get("error", "Rollback failed."))
             code = 404 if "not found" in err.lower() else 400
@@ -419,8 +504,16 @@ def create_app() -> FastAPI:
 
         async def _run_queued_task(task_text: str) -> dict[str, Any]:
             q_run_id = checkpoint_store.new_run_id()
-            router.register_budget_scope(q_run_id, max_tokens=40000, max_usd=0.0)
             q_guard = SupervisorGuard(ipc_client=supervisor_ipc)
+            allowed_q, deny_q = await asyncio.to_thread(q_guard.check_run_allowed, q_run_id)
+            if not allowed_q:
+                is_killed_q = deny_q.startswith("supervisor_killed:")
+                return {
+                    "status": "killed" if is_killed_q else "blocked",
+                    "outcome": "killed" if is_killed_q else "blocked",
+                    "halt_reason": deny_q,
+                }
+            router.register_budget_scope(q_run_id, max_tokens=40000, max_usd=0.0)
             q_pol_ctx = PolicyContext.from_env(workdir=mutation_engine.base_dir)
             q_pol_ctx.supervisor_required = q_guard.required
             q_pol_ctx.supervisor_check_fn = q_guard.is_reachable_or_in_grace
@@ -497,6 +590,11 @@ def create_app() -> FastAPI:
                     await emit("telemetry", f"[RECEIVED] {request.message} (run_id={run_id})")
 
                     sup_guard = SupervisorGuard(ipc_client=supervisor_ipc)
+                    allowed_chat, deny_chat = await asyncio.to_thread(sup_guard.check_run_allowed, run_id)
+                    if not allowed_chat:
+                        tag = "KILLED" if deny_chat.startswith("supervisor_killed:") else "BLOCKED"
+                        await emit("error", f"[SUPERVISOR {tag}] Run refused (run 'raone reset' to clear): {deny_chat}")
+                        return
                     pol_ctx = PolicyContext.from_env(
                         workdir=mutation_engine.base_dir,
                         allowed_domains=request.allow_net or None,
@@ -510,6 +608,17 @@ def create_app() -> FastAPI:
                         max_tokens=int(request.token_budget or 40000),
                         max_usd=float(request.budget_usd or 0.0),
                     )
+                    if supervisor_ipc.configured:
+                        router.set_scope_usage_reporter(
+                            run_id,
+                            lambda rid, payload: supervisor_ipc.report_gateway_usage(
+                                run_id=rid,
+                                cost_usd=float(payload.get("cost_usd", 0.0)),
+                                tokens_used=int(payload.get("tokens_used", 0)),
+                                provider=str(payload.get("provider", "")),
+                                model=str(payload.get("model", "")),
+                            ),
+                        )
                     hb_seq = {"n": 0}
 
                     def _chat_hb(st: dict[str, Any]) -> None:
@@ -538,6 +647,7 @@ def create_app() -> FastAPI:
                         policy_context=pol_ctx,
                         policy_engine=policy_engine,
                         checkpoint_store=checkpoint_store,
+                        audit_logger=audit_logger,
                         run_id=run_id,
                         budget_usd=request.budget_usd,
                         token_budget_override=request.token_budget,

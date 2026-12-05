@@ -140,7 +140,7 @@ class Stage0RemediationTests(unittest.TestCase):
                         method="POST",
                     )
                     try:
-                        with urllib.request.urlopen(req, timeout=5.0) as resp:
+                        with urllib.request.urlopen(req, timeout=5.0) as resp:  # noqa: S310
                             return resp.status, json.loads(resp.read().decode("utf-8"))
                     except urllib.error.HTTPError as exc:
                         return exc.code, json.loads(exc.read().decode("utf-8"))
@@ -160,7 +160,7 @@ class Stage0RemediationTests(unittest.TestCase):
 
                 # /health reports auth_configured and active_executions == 0
                 def _get_health() -> dict:
-                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=3.0) as h_resp:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=3.0) as h_resp:  # noqa: S310
                         return json.loads(h_resp.read().decode("utf-8"))
 
                 h_data = await asyncio.to_thread(_get_health)
@@ -254,10 +254,11 @@ class Stage0RemediationTests(unittest.TestCase):
         cmds: list[list[str]] = []
 
         class _HungProc:
-            pid = 99999
-            returncode = None
-            stdout = None
-            stderr = None
+            def __init__(self) -> None:
+                self.pid = 99999
+                self.returncode = None
+                self.stdout = None
+                self.stderr = None
 
             def kill(self) -> None:
                 self.returncode = -9
@@ -266,7 +267,8 @@ class Stage0RemediationTests(unittest.TestCase):
                 return 0
 
         class _RmProc:
-            returncode = 0
+            def __init__(self) -> None:
+                self.returncode = 0
 
             async def wait(self) -> int:
                 return 0

@@ -26,7 +26,7 @@ def resolve_bind_port(env: Optional[Mapping[str, str]] = None, default: int = 80
         if 1 <= parsed <= 65535:
             return parsed
     except ValueError:
-        pass
+        return default
     return default
 
 

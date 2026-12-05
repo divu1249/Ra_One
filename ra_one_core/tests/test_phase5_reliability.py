@@ -22,7 +22,7 @@ import cli as raone_cli  # noqa: E402
 from agent_graph import build_agent_graph  # noqa: E402
 from checkpoint_store import CheckpointStore  # noqa: E402
 from hardware_watchdog import ActuatorController, HardwareWatchdog, MockESP32Watchdog  # noqa: E402
-from hydra_router import HydraRouter  # noqa: E402
+from hydra_router import HydraRouter, ProviderHTTPStatusError  # noqa: E402
 from learning_engine import KnowledgeStore  # noqa: E402
 from memory_store import EpisodicMemoryStore  # noqa: E402
 from mutation_engine import MutationEngine  # noqa: E402
@@ -166,7 +166,6 @@ class Phase5ReliabilityTests(unittest.TestCase):
                     f,
                 )
 
-            repo_root = os.path.abspath(os.path.join(CORE_DIR, ".."))
             call_state = {"count": 0}
             second_call_arrived = threading.Event()
 
@@ -297,9 +296,7 @@ class Phase5ReliabilityTests(unittest.TestCase):
 
         # Fault injection sequence: Gemini 429 -> Groq timeout -> DeepSeek succeeds with cost estimate
         async def _gem_429(*_args, **_kwargs):
-            err = RuntimeError("HTTP 429")
-            setattr(err, "status_code", 429)
-            raise err
+            raise ProviderHTTPStatusError("HTTP 429", status_code=429)
 
         with patch.object(router, "_call_gemini", side_effect=_gem_429), patch.object(
             router,

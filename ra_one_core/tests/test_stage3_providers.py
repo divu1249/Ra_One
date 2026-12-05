@@ -11,7 +11,7 @@ if CORE_DIR not in sys.path:
 
 import test_phase4_hydra_loop  # noqa: F401,E402
 
-from hydra_router import HydraRouter, OfflineTaskQueue, RequestLevelError  # noqa: E402
+from hydra_router import HydraRouter, OfflineTaskQueue, ProviderHTTPStatusError, RequestLevelError  # noqa: E402
 from providers import (  # noqa: E402
     FreeLLMAPIAdapter,
     GeminiAdapter,
@@ -61,9 +61,7 @@ class Stage3ProviderTests(unittest.TestCase):
             router = HydraRouter(queue=q)
 
             async def _gem_429(*_args, **_kwargs):
-                err = RuntimeError("HTTP 429 rate limited")
-                setattr(err, "status_code", 429)
-                raise err
+                raise ProviderHTTPStatusError("HTTP 429 rate limited", status_code=429)
 
             async def _groq_ok(*_args, **_kwargs):
                 return ("ok response", 500, "llama-3.3-70b-versatile", 18)
@@ -87,8 +85,8 @@ class Stage3ProviderTests(unittest.TestCase):
     def test_offline_queue_worker_flushes_and_dead_letters(self) -> None:
         with tempfile.TemporaryDirectory() as tdir:
             q = OfflineTaskQueue(db_path=os.path.join(tdir, "worker_q.db"))
-            id_ok = q.enqueue("task ok", "initial error")
-            id_req_err = q.enqueue("task bad req", "initial error")
+            _id_ok = q.enqueue("task ok", "initial error")
+            _id_req_err = q.enqueue("task bad req", "initial error")
             id_retry = q.enqueue("task retry", "initial error")
 
             async def _runner(task_text: str):

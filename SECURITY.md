@@ -7,7 +7,7 @@
 
 ## 2. Immutable Kernel & Mutation Tiers (`mutation_engine.py`)
 - **Tier C (Immutable Kernel):** `IMMUTABLE_KERNEL_FILES`, `IMMUTABLE_BASENAMES`, `TIER_C_IMMUTABLE_FILES`, and `IMMUTABLE_PACKAGE_PREFIXES` block autonomous writes or self-healing repairs to core Python modules, `security_scope.toml`, Docker/compose configs, `server.ts`, `.env*`, and `.git*`. Path normalization rejects `..` traversal and symlinks escaping `base_dir`.
-- **Tier B (`TIER_B_CORE_FILES`):** Candidate staging (`RA_ONE_CANDIDATES_DIR`), HMAC-bound critic approval (`RA_ONE_APPROVAL_SECRET`), canary, independent audit, atomic symlink promotion, and post-flip auto-rollback execute inside Supervisor (`op="promote"` via Unix IPC) gated by `PolicyEngine` T2/T3 confirmation (`promote_tier_b`).
+- **Tier B (`TIER_B_CORE_FILES`):** Candidate staging (`RA_ONE_CANDIDATES_DIR`), operator-minted HMAC single-use expiring promotion token (`RA_ONE_PROMOTION_SECRET` via `raone approve-promotion`, never exposed to `ra_one_matrix`), supervisor-owned policy & mandatory test/canary execution inside isolated `sandbox_runner` (no secrets/no internet), independent audit, atomic symlink promotion, and post-flip auto-rollback execute inside Supervisor (`op="promote"` via Unix IPC) gated by `PolicyEngine` T2/T3 confirmation (`promote_tier_b`). Supervisor ignores any caller-supplied `test_cmd`/`canary_code`/`post_flip_check_code`.
 - **Tier A (`tools/learned/`, `strategies/`, `prompts/`):** Sandbox-verified before `ALLOW_LIVE_MUTATIONS=true` apply.
 - **Protected HUD:** `ra_one_terminal/` is protected against agent filesystem writes (`is_protected_hud_path`) and organization moves.
 

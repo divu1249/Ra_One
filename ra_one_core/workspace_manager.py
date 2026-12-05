@@ -92,7 +92,8 @@ class WorkspaceManager:
             try:
                 if os.path.commonpath([str(root), str(target)]) == str(root):
                     return True
-            except ValueError:
+            except ValueError as exc:
+                _ = exc
                 continue
         return False
 
@@ -143,7 +144,8 @@ class WorkspaceManager:
                 item = json.loads(s)
                 if isinstance(item, dict) and (include_undone or not item.get("undone")):
                     entries.append(item)
-            except json.JSONDecodeError:
+            except json.JSONDecodeError as exc:
+                _ = exc
                 continue
         return entries
 

@@ -1,3 +1,4 @@
+import contextlib
 import json
 import os
 import socket
@@ -27,13 +28,23 @@ class SupervisorIPCServer:
         socket_path: str,
         handler: Callable[[dict[str, Any]], dict[str, Any]],
         allowed_uids: Optional[tuple[int, ...]] = None,
+        *,
+        max_connections: int = 32,
+        read_timeout_seconds: float = 1.0,
+        max_request_bytes: int = 1_048_576,
     ) -> None:
         self.socket_path = socket_path
         self.handler = handler
         self.allowed_uids = allowed_uids
+        self.max_connections = max(1, int(max_connections))
+        self.read_timeout_seconds = max(0.05, float(read_timeout_seconds))
+        self.max_request_bytes = max(1024, int(max_request_bytes))
         self._sock: Optional[socket.socket] = None
         self._thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
+        self._conn_sem = threading.BoundedSemaphore(self.max_connections)
+        self._active_threads: set[threading.Thread] = set()
+        self._threads_lock = threading.Lock()
 
     def start(self) -> None:
         parent = os.path.dirname(os.path.abspath(self.socket_path))
@@ -42,17 +53,13 @@ class SupervisorIPCServer:
             os.unlink(self.socket_path)
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         srv.bind(self.socket_path)
-        try:
+        with contextlib.suppress(OSError):
             os.chmod(self.socket_path, 0o660)
-        except OSError:
-            pass
         raw_gid = os.getenv("RA_ONE_IPC_GID", "").strip()
         if raw_gid.isdigit():
-            try:
+            with contextlib.suppress(OSError):
                 os.chown(self.socket_path, -1, int(raw_gid))
-            except OSError:
-                pass
-        srv.listen(32)
+        srv.listen(max(64, self.max_connections * 2))
         srv.settimeout(0.25)
         self._sock = srv
         self._stop_event.clear()
@@ -64,59 +71,124 @@ class SupervisorIPCServer:
         while not self._stop_event.is_set():
             try:
                 conn, _ = self._sock.accept()
-            except socket.timeout:
+            except TimeoutError as exc:
+                _ = exc
                 continue
             except OSError:
                 break
+
+            if not self._conn_sem.acquire(blocking=False):
+                with conn:
+                    with contextlib.suppress(OSError):
+                        conn.settimeout(0.05)
+                        conn.sendall(
+                            (json.dumps({"ok": False, "error": "Supervisor IPC connection limit exceeded"}) + "\n").encode("utf-8")
+                        )
+                continue
+
+            worker = threading.Thread(
+                target=self._handle_client_conn,
+                args=(conn,),
+                daemon=True,
+                name="raone-sup-ipc-worker",
+            )
+            with self._threads_lock:
+                self._active_threads.add(worker)
+            try:
+                worker.start()
+            except Exception:
+                with self._threads_lock:
+                    self._active_threads.discard(worker)
+                self._conn_sem.release()
+                with contextlib.suppress(OSError):
+                    conn.close()
+
+    def _read_request_line(self, conn: socket.socket) -> tuple[bool, bytes, str]:
+        deadline = time.monotonic() + self.read_timeout_seconds
+        chunks: list[bytes] = []
+        total_bytes = 0
+        while not self._stop_event.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return False, b"", "Supervisor IPC read timeout"
+            conn.settimeout(max(0.02, min(0.25, remaining)))
+            try:
+                chunk = conn.recv(8192)
+            except TimeoutError:
+                if time.monotonic() >= deadline:
+                    return False, b"", "Supervisor IPC read timeout"
+                continue
+            if not chunk:
+                break
+            total_bytes += len(chunk)
+            if total_bytes > self.max_request_bytes and b"\n" not in chunk:
+                return False, b"", "Supervisor IPC request exceeds max size"
+            chunks.append(chunk)
+            if b"\n" in chunk:
+                break
+            if total_bytes >= self.max_request_bytes:
+                return False, b"", "Supervisor IPC request exceeds max size"
+        raw = b"".join(chunks)
+        first_line = raw.split(b"\n", 1)[0]
+        if len(first_line) > self.max_request_bytes:
+            return False, b"", "Supervisor IPC request exceeds max size"
+        return True, first_line, ""
+
+    def _handle_client_conn(self, conn: socket.socket) -> None:
+        try:
             with conn:
                 try:
                     peer = _extract_peer_cred(conn)
-                    if self.allowed_uids is not None and peer is not None:
-                        if peer["uid"] not in self.allowed_uids:
+                    if self.allowed_uids is not None and peer is not None and peer["uid"] not in self.allowed_uids:
+                        with contextlib.suppress(OSError):
+                            conn.settimeout(0.25)
                             conn.sendall(
                                 (json.dumps({"ok": False, "error": f"Unauthorized peer uid {peer['uid']}"}) + "\n").encode("utf-8")
                             )
-                            continue
-                    conn.settimeout(30.0)
-                    raw = b""
-                    while len(raw) < 1_048_576:
-                        chunk = conn.recv(8192)
-                        if not chunk:
-                            break
-                        raw += chunk
-                        if b"\n" in raw:
-                            break
-                    line = raw.split(b"\n", 1)[0].decode("utf-8", errors="replace").strip()
-                    req = json.loads(line) if line else {}
-                    if not isinstance(req, dict):
-                        resp = {"ok": False, "error": "Invalid IPC request"}
+                        return
+
+                    ok_read, raw_line, read_err = self._read_request_line(conn)
+                    if not ok_read:
+                        resp: dict[str, Any] = {"ok": False, "error": read_err}
                     else:
-                        if peer is not None:
-                            req = {**req, "_peer_cred": peer}
-                        resp = self.handler(req)
+                        line = raw_line.decode("utf-8", errors="replace").strip()
+                        req = json.loads(line) if line else {}
+                        if not isinstance(req, dict):
+                            resp = {"ok": False, "error": "Invalid IPC request"}
+                        else:
+                            if peer is not None:
+                                req = {**req, "_peer_cred": peer}
+                            resp = self.handler(req)
                 except Exception as exc:
                     resp = {"ok": False, "error": str(exc)}
-                try:
+                with contextlib.suppress(OSError):
+                    conn.settimeout(0.5)
                     conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
-                except OSError:
-                    pass
+        finally:
+            with self._threads_lock:
+                self._active_threads.discard(threading.current_thread())
+            self._conn_sem.release()
 
     def stop(self) -> None:
         self._stop_event.set()
         if self._sock is not None:
-            try:
+            with contextlib.suppress(OSError):
                 self._sock.close()
-            except OSError:
-                pass
             self._sock = None
         if self._thread is not None:
             self._thread.join(timeout=2.0)
             self._thread = None
+        with self._threads_lock:
+            workers = list(self._active_threads)
+        deadline = time.monotonic() + 1.0
+        for worker in workers:
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                break
+            worker.join(timeout=rem)
         if os.path.exists(self.socket_path):
-            try:
+            with contextlib.suppress(OSError):
                 os.unlink(self.socket_path)
-            except OSError:
-                pass
 
 
 class SupervisorIPCClient:
@@ -170,20 +242,13 @@ class SupervisorIPCClient:
         *,
         run_id: str = "",
         pid: Optional[int] = None,
-        pgid: Optional[int] = None,
     ) -> dict[str, Any]:
         actual_pid = pid if pid is not None else os.getpid()
-        if pgid is None:
-            try:
-                pgid = os.getpgrp()
-            except Exception:
-                pgid = actual_pid
         return self.call(
             {
                 "op": "register_pid",
                 "run_id": run_id,
                 "pid": int(actual_pid),
-                "pgid": int(pgid),
                 "ts": time.time(),
             }
         )
@@ -196,14 +261,8 @@ class SupervisorIPCClient:
         cost_usd: float = 0.0,
         tokens_used: int = 0,
         pid: Optional[int] = None,
-        pgid: Optional[int] = None,
     ) -> dict[str, Any]:
         actual_pid = pid if pid is not None else os.getpid()
-        if pgid is None:
-            try:
-                pgid = os.getpgrp()
-            except Exception:
-                pgid = actual_pid
         return self.call(
             {
                 "op": "heartbeat",
@@ -213,10 +272,36 @@ class SupervisorIPCClient:
                 "cost_usd": float(cost_usd),
                 "tokens_used": int(tokens_used),
                 "pid": int(actual_pid),
-                "pgid": int(pgid),
                 "ts": time.time(),
             }
         )
+
+    def report_gateway_usage(
+        self,
+        *,
+        run_id: str,
+        cost_usd: float,
+        tokens_used: int,
+        provider: str = "",
+        model: str = "",
+    ) -> dict[str, Any]:
+        return self.call(
+            {
+                "op": "gateway_usage",
+                "run_id": run_id,
+                "cost_usd": float(cost_usd),
+                "tokens_used": int(tokens_used),
+                "provider": provider,
+                "model": model,
+                "ts": time.time(),
+            }
+        )
+
+    def allow_run(self, run_id: str = "") -> dict[str, Any]:
+        return self.call({"op": "allow_run", "run_id": run_id})
+
+    def reset_signed(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.call({"op": "reset", "payload": payload})
 
     def query_status(self) -> dict[str, Any]:
         return self.call({"op": "status"})
@@ -275,20 +360,19 @@ class SupervisorIPCClient:
         candidate_dir: str,
         target_file: str,
         expected_sha256: str,
-        canary_code: Optional[str] = None,
-        test_cmd: Optional[list[str]] = None,
-        post_flip_check_code: Optional[str] = None,
+        *,
+        mutation_id: str = "",
+        approval_token: str = "",
         timeout_seconds: float = 30.0,
     ) -> dict[str, Any]:
         return self.call(
             {
                 "op": "promote",
+                "mutation_id": mutation_id,
                 "candidate_dir": candidate_dir,
                 "target_file": target_file,
                 "expected_sha256": expected_sha256,
-                "canary_code": canary_code,
-                "test_cmd": test_cmd,
-                "post_flip_check_code": post_flip_check_code,
+                "approval_token": approval_token,
             },
             timeout_override=max(timeout_seconds, self.timeout_seconds),
         )
@@ -316,7 +400,7 @@ def resolve_supervisor_status(ipc_client: Optional[SupervisorIPCClient] = None) 
     return 200, {
         "ok": True,
         "reachable": True,
-        "status": "online",
+        "status": "killed" if sup_status.get("killed") else "online",
         **sup_status,
     }
 
@@ -379,6 +463,33 @@ class SupervisorGuard:
                 return True, ""
             return False, self.last_error or f"supervisor unreachable for {elapsed:.2f}s (grace={self.grace_seconds}s)"
 
+    def check_run_allowed(self, run_id: str = "") -> tuple[bool, str]:
+        """Refuse start or auto-resume if supervisor has an active kill latch or reset_required flag."""
+        if not self.ipc_client.configured:
+            if self.required:
+                err = "RA_ONE_SUPERVISOR_SOCKET is not configured while supervisor is required."
+                self.record_failure(err)
+                return False, f"supervisor_unreachable:{err}"
+            return True, ""
+
+        resp = self.ipc_client.allow_run(run_id=run_id)
+        if resp.get("killed") or resp.get("reset_required"):
+            reason = str(resp.get("reason") or resp.get("trigger") or resp.get("error") or "supervisor_killed")
+            self.record_success(trigger=reason)
+            return False, f"supervisor_killed:{reason}"
+        if not resp.get("ok"):
+            if resp.get("reachable") is False:
+                err = str(resp.get("error") or "supervisor unreachable")
+                self.record_failure(err)
+                ok_grace, grace_err = self.is_reachable_or_in_grace()
+                if not ok_grace:
+                    return False, f"supervisor_unreachable:{grace_err}"
+                return True, ""
+            reason = str(resp.get("reason") or resp.get("error") or "run_denied")
+            return False, f"supervisor_killed:{reason}"
+        self.record_success()
+        return True, ""
+
     def send_heartbeat(
         self,
         *,
@@ -399,6 +510,10 @@ class SupervisorGuard:
             reg = self.ipc_client.register_worker(run_id=run_id)
             if reg.get("ok"):
                 self._registered = True
+            elif reg.get("killed") or reg.get("reset_required"):
+                trig = str(reg.get("trigger") or "supervisor_killed")
+                self.record_success(trigger=trig)
+                return reg
 
         resp = self.ipc_client.send_heartbeat(
             run_id=run_id,
@@ -407,6 +522,10 @@ class SupervisorGuard:
             cost_usd=cost_usd,
             tokens_used=tokens_used,
         )
+        if resp.get("killed") or resp.get("reset_required"):
+            trig = str(resp.get("trigger") or resp.get("error") or "supervisor_killed")
+            self.record_success(trigger=trig)
+            return resp
         if not resp.get("ok"):
             self.record_failure(str(resp.get("error") or "supervisor unreachable"))
             return resp

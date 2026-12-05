@@ -68,9 +68,11 @@ if "httpx" not in sys.modules and importlib.util.find_spec("httpx") is None:
                 req_headers.setdefault("Content-Type", "application/json")
 
             def _do():
+                if not str(url).lower().startswith(("http://127.0.0.1", "http://localhost")):
+                    raise ValueError(f"Stub only permits localhost URLs: {url}")
                 req = urllib.request.Request(url, data=data_bytes, headers=req_headers, method=method)
                 try:
-                    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                    with urllib.request.urlopen(req, timeout=timeout_s) as resp:  # noqa: S310
                         body = resp.read().decode("utf-8", errors="replace")
                         return _Response(resp.status, text=body, headers=dict(resp.headers.items()))
                 except urllib.error.HTTPError as err:
@@ -265,6 +267,7 @@ from hydra_router import (  # noqa: E402
     EmptyCompletionError,
     HydraRouter,
     OfflineTaskQueue,
+    ProviderHTTPStatusError,
     RequestLevelError,
     TruncatedOutputError,
     normalize_freellmapi_base_url,
@@ -311,10 +314,7 @@ class Phase4HydraLoopAndMemoryTests(unittest.TestCase):
 
         async def _fake_gemini(*args, **kwargs):
             calls.append("gemini")
-            err = RuntimeError("HTTP 429 rate limited")
-            setattr(err, "status_code", 429)
-            setattr(err, "retry_after", 30.0)
-            raise err
+            raise ProviderHTTPStatusError("HTTP 429 rate limited", status_code=429, retry_after=30.0)
 
         async def _fake_groq(*args, **kwargs):
             calls.append("groq")
@@ -334,9 +334,7 @@ class Phase4HydraLoopAndMemoryTests(unittest.TestCase):
             self.assertEqual(calls, ["groq"])
 
             async def _fake_groq_401(*args, **kwargs):
-                err = RuntimeError("HTTP 401 unauthorized")
-                setattr(err, "status_code", 401)
-                raise err
+                raise ProviderHTTPStatusError("HTTP 401 unauthorized", status_code=401)
 
             now_clock[0] = 200.0
             with patch.object(router, "_call_openai_compat", side_effect=_fake_groq_401), patch.object(
@@ -488,7 +486,7 @@ class Phase4HydraLoopAndMemoryTests(unittest.TestCase):
         now_clock = [1000.0]
         router = HydraRouter(clock_fn=lambda: now_clock[0])
 
-        get_calls = 0
+        get_counter = {"count": 0}
 
         class _FakeClient:
             async def __aenter__(self):
@@ -498,18 +496,17 @@ class Phase4HydraLoopAndMemoryTests(unittest.TestCase):
                 return False
 
             async def get(self, *_args, **_kwargs):
-                nonlocal get_calls
-                get_calls += 1
+                get_counter["count"] += 1
                 return httpx.Response(200, json={"data": [{"id": "llama-3.3-70b-versatile"}]})
 
         with patch("hydra_router.httpx.AsyncClient", return_value=_FakeClient()):
             m1 = asyncio.run(router._discover_groq_models({}, "llama-3.3-70b-versatile", 5.0))
             m2 = asyncio.run(router._discover_groq_models({}, "llama-3.3-70b-versatile", 5.0))
-            self.assertEqual(get_calls, 1)
+            self.assertEqual(get_counter["count"], 1)
             self.assertEqual(m1, m2)
             now_clock[0] = 1400.0
             asyncio.run(router._discover_groq_models({}, "llama-3.3-70b-versatile", 5.0))
-            self.assertEqual(get_calls, 2)
+            self.assertEqual(get_counter["count"], 2)
 
         router_dl = HydraRouter(clock_fn=lambda: now_clock[0])
 

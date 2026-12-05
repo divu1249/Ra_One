@@ -1,0 +1,7 @@
+{
+  "sandbox_url": "http://sandbox_runner:8090/execute",
+  "health_url": "http://ra_one_matrix:8000/health",
+  "timeout_seconds": 15,
+  "test_code": "import ast, os, pathlib\nfor p in sorted(pathlib.Path('.').rglob('*.py')):\n    ast.parse(p.read_text(encoding='utf-8'), filename=str(p))\nassert 'RA_ONE_SUPERVISOR_SECRET' not in os.environ\nassert 'RA_ONE_PROMOTION_SECRET' not in os.environ\n",
+  "canary_code": "import schemas\nassert schemas is not None\n"
+}

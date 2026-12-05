@@ -1,5 +1,6 @@
 import ast
 import asyncio
+import contextlib
 import hashlib
 import json
 import os
@@ -158,17 +159,38 @@ def _collect_learned_tool_sources(
     return sources
 
 
+def _write_sandbox_files(work_dir: str, sandbox_files: Optional[dict[str, str]]) -> None:
+    if not sandbox_files:
+        return
+    root_real = os.path.realpath(work_dir)
+    for rel_path, content in sandbox_files.items():
+        if not isinstance(rel_path, str) or not isinstance(content, str):
+            continue
+        norm = rel_path.replace("\\", "/").strip()
+        if not norm or norm.startswith("/") or ".." in norm.split("/") or "\x00" in norm:
+            continue
+        dest = os.path.realpath(os.path.join(root_real, norm))
+        if os.path.commonpath([root_real, dest]) != root_real or dest == root_real:
+            continue
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        with open(dest, "w", encoding="utf-8") as fh:
+            fh.write(content)
+
+
 def _populate_work_dir(
     work_dir: str,
     code: str,
     learned_tools_dir: Optional[str] = None,
     learned_tool_sources: Optional[dict[str, str]] = None,
     runner_work_dir: Optional[str] = None,
+    sandbox_files: Optional[dict[str, str]] = None,
 ) -> str:
     user_script = os.path.join(work_dir, "sandbox_task.py")
     runner_script = os.path.join(work_dir, "_raone_runner.py")
     effective_root = runner_work_dir or work_dir
     effective_script = os.path.join(effective_root, "sandbox_task.py")
+
+    _write_sandbox_files(work_dir, sandbox_files)
 
     sources = (
         learned_tool_sources
@@ -225,14 +247,12 @@ def _make_posix_preexec(timeout_seconds: int):
             limits.append((resource.RLIMIT_NPROC, (max_procs, max_procs)))
 
         for res_key, (soft, hard) in limits:
-            try:
-                cur_soft, cur_hard = resource.getrlimit(res_key)
+            with contextlib.suppress(Exception):
+                _cur_soft, cur_hard = resource.getrlimit(res_key)
                 if cur_hard != resource.RLIM_INFINITY:
                     hard = min(hard, cur_hard)
                 soft = min(soft, hard)
                 resource.setrlimit(res_key, (soft, hard))
-            except Exception:
-                pass
 
     return _apply_limits
 
@@ -289,17 +309,13 @@ async def _run_bounded_subprocess(
         return stdout, stderr, int(rc if rc is not None else 1), False
     except (asyncio.TimeoutError, TimeoutError):
         if proc.returncode is None:
-            try:
+            with contextlib.suppress(ProcessLookupError):
                 if use_process_group_kill and os.name == "posix":
                     os.killpg(proc.pid, signal.SIGKILL)
                 else:
                     proc.kill()
-            except ProcessLookupError:
-                pass
-            try:
+            with contextlib.suppress(Exception):
                 await asyncio.wait_for(proc.wait(), timeout=2.0)
-            except Exception:
-                pass
         return "", "", 124, True
 
 
@@ -323,6 +339,7 @@ class SubprocessSandboxBackend(SandboxBackend):
         timeout_seconds: int = 10,
         learned_tools_dir: Optional[str] = None,
         learned_tool_sources: Optional[dict[str, str]] = None,
+        sandbox_files: Optional[dict[str, str]] = None,
     ) -> SandboxResult:
         with tempfile.TemporaryDirectory(prefix="raone_sb_") as work_dir:
             runner_script = _populate_work_dir(
@@ -330,6 +347,7 @@ class SubprocessSandboxBackend(SandboxBackend):
                 code,
                 learned_tools_dir=learned_tools_dir,
                 learned_tool_sources=learned_tool_sources,
+                sandbox_files=sandbox_files,
             )
             clean_env = build_clean_sandbox_env(work_dir)
             preexec = _make_posix_preexec(timeout_seconds)
@@ -395,13 +413,13 @@ class BubblewrapSandboxBackend(SandboxBackend):
                 "--ro-bind", "/lib", "/lib",
                 "--proc", "/proc",
                 "--dev", "/dev",
-                "--tmpfs", "/tmp",
+                "--tmpfs", "/tmp",  # noqa: S108  # nosec B108 - isolated container tmpfs mount
                 "--bind", work_dir, "/sandbox",
                 "--chdir", "/sandbox",
                 "--clearenv",
                 "--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin",
                 "--setenv", "HOME", "/sandbox",
-                "--setenv", "TMPDIR", "/tmp",
+                "--setenv", "TMPDIR", "/tmp",  # noqa: S108  # nosec B108 - isolated container tmpfs path
                 "--setenv", "PYTHONDONTWRITEBYTECODE", "1",
                 "--setenv", "PYTHONUNBUFFERED", "1",
             ]
@@ -459,8 +477,8 @@ class DockerSandboxBackend(SandboxBackend):
                 env={"PATH": os.getenv("PATH", "/usr/local/bin:/usr/bin:/bin")},
             )
             await asyncio.wait_for(rm_proc.wait(), timeout=5.0)
-        except Exception:
-            pass
+        except Exception as cleanup_exc:
+            _ = cleanup_exc
 
     async def execute_python(
         self,
@@ -472,7 +490,7 @@ class DockerSandboxBackend(SandboxBackend):
         container_name = f"raone_sb_{exec_id}"
         with tempfile.TemporaryDirectory(prefix="raone_dkr_") as work_dir:
             _populate_work_dir(work_dir, code, learned_tools_dir=learned_tools_dir, runner_work_dir="/sandbox")
-            os.chmod(work_dir, 0o755)
+            os.chmod(work_dir, 0o755)  # noqa: S103  # nosec B103 - read-only mount readable by UID 65534 container
             mem_mb = max(128, int(os.getenv("SANDBOX_MEMORY_MB", str(DEFAULT_SANDBOX_MEMORY_MB))))
 
             cmd = [
@@ -501,7 +519,7 @@ class DockerSandboxBackend(SandboxBackend):
                 "-v",
                 f"{work_dir}:/sandbox:ro",
                 "-w",
-                "/tmp",
+                "/tmp",  # noqa: S108  # nosec B108 - ephemeral read-only container tmpfs workdir
                 "-e",
                 "PYTHONDONTWRITEBYTECODE=1",
                 "-e",
@@ -564,6 +582,7 @@ class RemoteSandboxBackend(SandboxBackend):
         timeout_seconds: int = 10,
         learned_tools_dir: Optional[str] = None,
         requested_tools: Optional[set[str]] = None,
+        sandbox_files: Optional[dict[str, str]] = None,
     ) -> SandboxResult:
         if not self.endpoint_url:
             msg = "RemoteSandboxError: RA_ONE_SANDBOX_URL is not configured."
@@ -572,7 +591,7 @@ class RemoteSandboxBackend(SandboxBackend):
             msg = "RemoteSandboxAuthError: RA_ONE_SANDBOX_SECRET is required for authenticated remote sandbox execution."
             return SandboxResult(success=False, stdout="", stderr=msg, exit_code=1, traceback_text=msg)
 
-        payload = {
+        payload: dict[str, Any] = {
             "code": code,
             "timeout_seconds": max(1, int(timeout_seconds)),
             "learned_tools": _collect_learned_tool_sources(
@@ -581,7 +600,13 @@ class RemoteSandboxBackend(SandboxBackend):
                 requested_tools=requested_tools,
             ),
         }
+        if sandbox_files:
+            payload["files"] = sandbox_files
         raw_body = json.dumps(payload).encode("utf-8")
+
+        if not self.endpoint_url.lower().startswith(("http://", "https://")):
+            msg = f"RemoteSandboxError: Unsupported sandbox URL scheme '{self.endpoint_url}'."
+            return SandboxResult(success=False, stdout="", stderr=msg, exit_code=1, traceback_text=msg)
 
         def _post_sync() -> dict[str, object]:
             headers = {
@@ -589,7 +614,7 @@ class RemoteSandboxBackend(SandboxBackend):
                 "X-Sandbox-Token": self.shared_secret,
             }
             req = urllib.request.Request(self.endpoint_url, data=raw_body, headers=headers, method="POST")
-            with urllib.request.urlopen(req, timeout=float(max(1, timeout_seconds) + 5)) as resp:
+            with urllib.request.urlopen(req, timeout=float(max(1, timeout_seconds) + 5)) as resp:  # noqa: S310  # nosec B310 - scheme validated above
                 return json.loads(resp.read().decode("utf-8"))
 
         try:

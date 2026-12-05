@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import hashlib
 import hmac
 import json
@@ -19,13 +20,16 @@ install_log_redaction()
 
 logger = logging.getLogger("ra_one.sandbox_runner")
 
-MAX_REQUEST_BYTES = 512 * 1024
+MAX_REQUEST_BYTES = 768 * 1024
 MAX_CODE_BYTES = 256 * 1024
 MAX_LEARNED_TOOLS_COUNT = 16
 MAX_SINGLE_TOOL_BYTES = 64 * 1024
 MAX_TOTAL_TOOLS_BYTES = 256 * 1024
+MAX_SANDBOX_FILES_COUNT = 32
+MAX_TOTAL_SANDBOX_FILES_BYTES = 512 * 1024
 DEFAULT_MAX_CONCURRENT = 4
 SAFE_TOOL_FILENAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}\.py$")
+SAFE_SANDBOX_RELPATH_RE = re.compile(r"^[A-Za-z0-9_./-]{1,128}$")
 
 
 def generate_runner_secret(num_bytes: int = 32) -> str:
@@ -120,10 +124,38 @@ def _validate_execute_payload(payload: Any) -> tuple[bool, int, str, dict[str, A
                 return False, HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "Total learned_tools payload exceeds size limit", {}
             learned_tools[k] = v
 
+    raw_files = payload.get("files")
+    sandbox_files: dict[str, str] = {}
+    if raw_files is not None:
+        if not isinstance(raw_files, dict):
+            return False, HTTPStatus.BAD_REQUEST, "files must be an object", {}
+        if len(raw_files) > MAX_SANDBOX_FILES_COUNT:
+            return False, HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "Too many sandbox files", {}
+        total_file_bytes = 0
+        for rel_k, rel_v in raw_files.items():
+            if not isinstance(rel_k, str) or not isinstance(rel_v, str):
+                return False, HTTPStatus.BAD_REQUEST, "files entries must map relative path to text", {}
+            norm_k = rel_k.replace("\\", "/").strip()
+            if (
+                not norm_k
+                or norm_k.startswith("/")
+                or ".." in norm_k.split("/")
+                or not SAFE_SANDBOX_RELPATH_RE.match(norm_k)
+            ):
+                return False, HTTPStatus.BAD_REQUEST, f"Unsafe sandbox file path: {rel_k[:40]}", {}
+            f_len = len(rel_v.encode("utf-8", errors="replace"))
+            if f_len > MAX_SINGLE_TOOL_BYTES:
+                return False, HTTPStatus.REQUEST_ENTITY_TOO_LARGE, f"File '{norm_k}' exceeds size cap", {}
+            total_file_bytes += f_len
+            if total_file_bytes > MAX_TOTAL_SANDBOX_FILES_BYTES:
+                return False, HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "Total sandbox files payload exceeds limit", {}
+            sandbox_files[norm_k] = rel_v
+
     return True, HTTPStatus.OK, "", {
         "code": raw_code,
         "timeout_seconds": timeout_seconds,
         "learned_tools": learned_tools,
+        "files": sandbox_files,
     }
 
 
@@ -145,10 +177,8 @@ async def _send_json(
     writer.write(headers + body)
     await writer.drain()
     writer.close()
-    try:
+    with contextlib.suppress(OSError, RuntimeError):
         await writer.wait_closed()
-    except Exception:
-        pass
 
 
 async def handle_connection(
@@ -239,6 +269,7 @@ async def handle_connection(
             code=clean["code"],
             timeout_seconds=clean["timeout_seconds"],
             learned_tool_sources=clean["learned_tools"],
+            sandbox_files=clean.get("files") or None,
         )
         await _send_json(
             writer,
@@ -264,7 +295,7 @@ async def handle_connection(
 
 async def main() -> None:
     validate_runner_startup()
-    host = os.getenv("SANDBOX_RUNNER_HOST", "0.0.0.0").strip() or "0.0.0.0"
+    host = os.getenv("SANDBOX_RUNNER_HOST", "127.0.0.1").strip() or "127.0.0.1"
     port = int(os.getenv("SANDBOX_RUNNER_PORT", "8090"))
     max_conc = max(1, int(os.getenv("SANDBOX_RUNNER_MAX_CONCURRENT", str(DEFAULT_MAX_CONCURRENT))))
     limiter = RunnerExecutionLimiter(max_concurrent=max_conc)

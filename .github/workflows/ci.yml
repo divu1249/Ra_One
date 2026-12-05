@@ -35,14 +35,18 @@ jobs:
           pip install -r ra_one_core/requirements-dev.txt
       - name: Bytecode compile check
         run: python -m compileall -q raone.py ra_one_core scripts
+      - name: Version sync & AST hygiene check
+        run: python -c "import scripts.run_gates as rg; assert rg._check_version_sync()['status'] == 'Verified'; ah = rg._run_ast_hygiene(); assert ah['status'] == 'Verified', ah['issues']"
       - name: Ruff lint
         run: ruff check raone.py ra_one_core scripts
       - name: Bandit security scan
         run: bandit -r ra_one_core -x ra_one_core/tests -ll
       - name: Dependency vulnerability audit (pip-audit)
         run: pip-audit -r ra_one_core/requirements.txt
-      - name: Run Python test suite
-        run: pytest -q ra_one_core/tests
+      - name: Run Python test suite (unittest & pytest)
+        run: |
+          python -m unittest discover -s ra_one_core/tests -v
+          pytest -q ra_one_core/tests
 
   node-proxy-and-hud:
     needs: secret-and-env-hygiene

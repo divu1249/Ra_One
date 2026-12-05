@@ -30,6 +30,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--candidates-root", default="")
     p.add_argument("--socket-path", default="", help="Optional Unix domain socket path for IPC mode")
     p.add_argument("--ipc-only", action="store_true", help="Serve IPC/trigger loop without launching a local child")
+    p.add_argument("--exit-on-kill", action="store_true", help="Exit --ipc-only loop immediately after first enforced kill")
     p.add_argument("--allowed-uids", default="", help="Comma-separated peer UIDs authorized for IPC socket")
     p.add_argument("cmd", nargs=argparse.REMAINDER, help="Child command to supervise (after --)")
     return p
@@ -68,12 +69,30 @@ def main(argv: Optional[list[str]] = None) -> int:
     try:
         if args.ipc_only:
             started = time.time()
+            announced_latch = False
             while True:
-                trig = sup.check_triggers(started)
+                reset_res = sup.check_and_apply_reset()
+                if reset_res is not None:
+                    started = time.time()
+                    announced_latch = False
+                    print(json.dumps(reset_res), flush=True)
+
+                if sup.is_kill_latched() is not None:
+                    stray = sup.enforce_stray_kill()
+                    if stray or not announced_latch:
+                        announced_latch = True
+                        if stray:
+                            print(json.dumps({"killed_stray_pids": stray}), flush=True)
+                    time.sleep(args.poll_interval)
+                    continue
+
+                trig = sup.check_triggers(started, idle_without_heartbeat=True)
                 if trig is not None:
                     kill_res = sup.enforce_kill(trig)
                     print(json.dumps(kill_res), flush=True)
-                    return 4
+                    announced_latch = True
+                    if args.exit_on_kill:
+                        return 4
                 time.sleep(args.poll_interval)
 
         daemon = SupervisorDaemon(

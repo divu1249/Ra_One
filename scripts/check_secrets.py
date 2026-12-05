@@ -134,7 +134,8 @@ def scan_repository(repo_root: str | Path) -> dict[str, object]:
             if full.stat().st_size > 1_000_000:
                 continue
             lines = full.read_text(encoding="utf-8", errors="replace").splitlines()
-        except OSError:
+        except OSError as exc:
+            _ = exc
             continue
 
         for lineno, line in enumerate(lines, start=1):
@@ -152,9 +153,11 @@ def scan_repository(repo_root: str | Path) -> dict[str, object]:
                     )
                     break
 
+    mode = "git ls-files" if tracked is not None else "workspace walk (no .git mounted)"
     return {
         "ok": len(violations) == 0,
         "git_repo_checked": tracked is not None,
+        "scan_mode": mode,
         "files_checked": len(candidate_files),
         "violation_count": len(violations),
         "violations": violations,
@@ -166,11 +169,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repo-root", default=str(Path(__file__).resolve().parent.parent))
     args = parser.parse_args(argv)
     res = scan_repository(args.repo_root)
+    mode = str(res["scan_mode"])
     if res["ok"]:
-        mode = "git ls-files" if res["git_repo_checked"] else "workspace walk (no .git mounted)"
         print(f"OK: 0 violations across {res['files_checked']} files ({mode}).")
         return 0
-    print(f"FAIL: {res['violation_count']} secret/env violation(s) detected:")
+    print(f"FAIL ({mode}): {res['violation_count']} secret/env violation(s) detected:")
     for item in res["violations"]:  # type: ignore[index]
         print(f" - [{item['rule']}] {item['file']}:{item['line']}")
     return 1

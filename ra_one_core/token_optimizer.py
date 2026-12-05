@@ -78,10 +78,8 @@ class ArtifactStore:
             os.replace(tmp, dest)
         except Exception:
             if os.path.exists(tmp):
-                try:
+                with contextlib.suppress(OSError):
                     os.remove(tmp)
-                except OSError:
-                    pass
             raise
 
 

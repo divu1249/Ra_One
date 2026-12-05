@@ -1,3 +1,4 @@
+import contextlib
 import os
 import re
 from dataclasses import dataclass
@@ -31,6 +32,7 @@ ENV_SPECS: tuple[EnvVarSpec, ...] = (
     EnvVarSpec("RA_ONE_SANDBOX_SECRET", "sandbox", "conditional", True, "", "non_empty", (), "", "Remote sandbox refuses startup / fail closed"),
     EnvVarSpec("RA_ONE_SUPERVISOR_REQUIRED", "supervisor", "config", False, "true", "bool", (), "", "Defaults to true (strict signed commands)"),
     EnvVarSpec("RA_ONE_SUPERVISOR_SECRET", "supervisor", "conditional", True, "", "non_empty", (), "", "Supervisor signed kill/reset & daemon fail closed"),
+    EnvVarSpec("RA_ONE_PROMOTION_SECRET", "supervisor", "conditional", True, "", "non_empty", (), "", "Tier-B promotions fail closed (operator/supervisor only)"),
     EnvVarSpec("RA_ONE_WATCHDOG_SECRET", "hardware", "conditional", True, "", "non_empty", (), "", "Hardware watchdog & ESP32 replay guard disabled"),
     EnvVarSpec("RA_ONE_APPROVAL_SECRET", "evolution", "conditional", True, "", "non_empty", (), "", "Durable mutation approvals & Tier-B promotion blocked"),
     EnvVarSpec("RA_ONE_REQUIRE_PERSISTENT_APPROVAL_SECRET", "evolution", "config", False, "false", "bool", (), "", "Uses ephemeral secret per boot when false"),
@@ -63,7 +65,9 @@ ENV_SPECS: tuple[EnvVarSpec, ...] = (
     EnvVarSpec("RA_ONE_CONFIRMATION_TTL_SECONDS", "policy", "config", False, "300", "int", (), "", "Per-call confirmation TTL"),
     EnvVarSpec("RA_ONE_HEARTBEAT_INTERVAL_SECONDS", "supervisor", "config", False, "5", "float", (), "", "Background heartbeat cadence"),
     EnvVarSpec("RA_ONE_SUPERVISOR_SOCKET", "supervisor", "optional", False, "", "non_empty", (), "", "Unix socket IPC path for out-of-process supervisor"),
+    EnvVarSpec("RA_ONE_SUPERVISOR_PROMOTION_CONFIG", "supervisor", "optional", False, "", "non_empty", (), "", "Supervisor-owned promotion policy JSON path"),
     EnvVarSpec("RA_ONE_SUPERVISOR_GRACE_SECONDS", "supervisor", "config", False, "15", "float", (), "", "Grace period before fail-closed T2/T3 block on unreachable supervisor"),
+    EnvVarSpec("RA_ONE_AGENT_UID", "supervisor", "optional", False, "", "int", (), "", "Agent process UID monitored by external supervisor /proc scan"),
     EnvVarSpec("RA_ONE_CANDIDATES_DIR", "evolution", "optional", False, "", "non_empty", (), "", "Shared staging directory for Tier-B candidates"),
     EnvVarSpec("RA_ONE_RELEASES_DIR", "evolution", "optional", False, "", "non_empty", (), "", "Supervisor-owned immutable releases directory"),
     EnvVarSpec("RA_ONE_IPC_GID", "supervisor", "optional", False, "", "int", (), "", "Shared Unix group ID for supervisor IPC socket permissions"),
@@ -219,10 +223,8 @@ def init_env_file(
     example_path = root / ".env.example"
 
     if dest.exists() and not overwrite:
-        try:
+        with contextlib.suppress(OSError):
             os.chmod(dest, 0o600)
-        except OSError:
-            pass
         return {"ok": True, "created": False, "path": str(dest), "mode": "0600", "reason": "already_exists"}
 
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -239,10 +241,8 @@ def init_env_file(
         os.write(fd, content.encode("utf-8"))
     finally:
         os.close(fd)
-    try:
+    with contextlib.suppress(OSError):
         os.chmod(dest, 0o600)
-    except OSError:
-        pass
     return {"ok": True, "created": True, "path": str(dest), "mode": "0600"}
 
 
@@ -286,7 +286,7 @@ def check_env_status(
                 eff_required = True
             elif spec.name == "RA_ONE_WATCHDOG_SECRET" and hw_enabled:
                 eff_required = True
-            elif spec.name == "RA_ONE_APPROVAL_SECRET" and (live_mut or req_app):
+            elif spec.name in ("RA_ONE_APPROVAL_SECRET", "RA_ONE_PROMOTION_SECRET") and (live_mut or req_app):
                 eff_required = True
             elif spec.name in ("FREELLMAPI_BASE_URL", "FREELLMAPI_API_KEY") and free_enabled:
                 eff_required = True

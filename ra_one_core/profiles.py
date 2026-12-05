@@ -115,8 +115,10 @@ def _read_meminfo_mb() -> tuple[int, int]:
 
 def _probe_ollama(endpoint: str = "http://127.0.0.1:11434", timeout_s: float = 0.3) -> tuple[bool, list[str]]:
     url = endpoint.rstrip("/") + "/api/tags"
+    if not url.lower().startswith(("http://", "https://")):
+        return False, []
     try:
-        with urllib.request.urlopen(url, timeout=timeout_s) as resp:
+        with urllib.request.urlopen(url, timeout=timeout_s) as resp:  # noqa: S310  # nosec B310 - scheme validated above
             if resp.status != 200:
                 return False, []
             import json

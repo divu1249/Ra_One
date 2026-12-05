@@ -50,7 +50,7 @@ class TestPhase4RavanaPillars(unittest.TestCase):
             fake_key = "gsk_testSecretTokenValue987654321"
             with open(secret_file, "w", encoding="utf-8") as fh:
                 fh.write(f'GROQ_KEY = "{fake_key}"\n')
-            os.chmod(secret_file, 0o666)
+            os.chmod(secret_file, 0o666)  # nosec B103 - intentionally tests world-writable detection
 
             audit_res = pack.run_defensive_audit(
                 tmp,

@@ -1,3 +1,4 @@
+import contextlib
 import csv
 import json
 import math
@@ -6,6 +7,12 @@ import sqlite3
 import struct
 import wave
 from typing import Any, Optional
+
+
+def _quote_sqlite_ident(name: str) -> str:
+    if "\x00" in name:
+        raise ValueError("Invalid NUL byte in SQLite identifier")
+    return '"' + name.replace('"', '""') + '"'
 
 
 class MediaEngine:
@@ -156,8 +163,9 @@ class MediaEngine:
             ]
             schema: dict[str, Any] = {}
             for tbl in tables[:25]:
-                cnt = int(conn.execute(f'SELECT COUNT(*) FROM "{tbl}"').fetchone()[0])
-                cols = [r[1] for r in conn.execute(f'PRAGMA table_info("{tbl}")').fetchall()]
+                q_tbl = _quote_sqlite_ident(tbl)
+                cnt = int(conn.execute(f"SELECT COUNT(*) FROM {q_tbl}").fetchone()[0])  # nosec B608  # noqa: S608
+                cols = [r[1] for r in conn.execute(f"PRAGMA table_info({q_tbl})").fetchall()]  # nosec B608  # noqa: S608
                 schema[tbl] = {"rows": cnt, "columns": cols}
             return {
                 "ok": True,
@@ -221,14 +229,12 @@ class MediaEngine:
 
         ocr_text = None
         ocr_status = "optional_dependency_missing"
-        try:
+        with contextlib.suppress(ImportError, OSError, RuntimeError, ValueError):
             import pytesseract  # type: ignore
             from PIL import Image  # type: ignore
 
             ocr_text = pytesseract.image_to_string(Image.open(real_p))[:2000]
             ocr_status = "ready"
-        except Exception:
-            pass
 
         return {
             "ok": True,

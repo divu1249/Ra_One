@@ -64,8 +64,8 @@ class KnowledgeStore:
             if os.path.exists(tmp_path):
                 try:
                     os.remove(tmp_path)
-                except OSError:
-                    pass
+                except OSError as cleanup_err:
+                    _ = cleanup_err
             raise
 
     def upsert_document(

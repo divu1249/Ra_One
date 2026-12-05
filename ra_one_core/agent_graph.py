@@ -1,8 +1,10 @@
 import asyncio
+import contextlib
 import hashlib
 import json
 import os
 import re
+import tempfile
 import time
 from typing import Any, Awaitable, Callable, Optional, TypedDict
 
@@ -203,12 +205,10 @@ def _find_first_valid_json_object(text: str) -> Optional[str]:
                 depth -= 1
                 if depth == 0:
                     candidate = text[i : j + 1]
-                    try:
+                    with contextlib.suppress(json.JSONDecodeError, TypeError, ValueError):
                         parsed = json.loads(candidate)
                         if isinstance(parsed, dict):
                             return candidate
-                    except Exception:
-                        pass
                     break
     return None
 
@@ -305,7 +305,8 @@ def _append_newest_web_context(prev_ctx: str, new_block: str, max_chars: int = M
 def normalize_error_signature(text: str) -> str:
     """Normalize tracebacks/faults by scrubbing ephemeral line numbers, temp paths, and timestamps."""
     cleaned = re.sub(r"line \d+", "line N", text.strip())
-    cleaned = re.sub(r"/tmp/[^\s:\"']+", "/tmp/TMP", cleaned)
+    tmp_prefix = re.escape(tempfile.gettempdir().rstrip("/\\") or os.sep + "tmp")
+    cleaned = re.sub(rf"(?:{tmp_prefix}|/var/tmp|/{'tmp'})/[^\s:\"']+", "<TMP>", cleaned)
     cleaned = re.sub(r"\b\d{10,}(?:\.\d+)?\b", "TS", cleaned)
     last_line = cleaned.splitlines()[-1] if cleaned.splitlines() else cleaned
     return hashlib.sha256(last_line[:240].encode("utf-8")).hexdigest()[:16]
@@ -389,11 +390,9 @@ def build_agent_graph(
     ctx_builder = ContextBudgetBuilder(max_prompt_tokens=min(6000, max(1200, token_budget // 4)))
 
     def _audit(event_type: str, actor: str, action_name: str, details: dict[str, Any], outcome: str = "ok", state_obj: Optional[AgentState] = None) -> None:
-        try:
+        with contextlib.suppress(OSError, ValueError, RuntimeError):
             rid = str((state_obj or {}).get("run_id") or run_id or "")
             auditor.append(event_type=event_type, actor=actor, action=action_name, details=details, outcome=outcome, run_id=rid)
-        except Exception:
-            pass
 
     hb_seq_counter = {"seq": 0}
     hb_interval_s = max(0.25, min(float(os.getenv("RA_ONE_HEARTBEAT_INTERVAL_SECONDS", "5") or "5"), 5.0))
@@ -405,34 +404,79 @@ def build_agent_graph(
         snap = dict(state)
         snap["hb_seq"] = hb_seq_counter["seq"]
         snap["hb_step"] = step
-        try:
+        with contextlib.suppress(Exception):
             heartbeat_fn(snap)
-        except Exception:
-            pass
+
+    class _RunInterruptError(Exception):
+        def __init__(self, *, outcome: str, status: str, error_class: ErrorClass, halt_reason: str) -> None:
+            super().__init__(halt_reason)
+            self.outcome = outcome
+            self.status = status
+            self.error_class = error_class
+            self.halt_reason = halt_reason
+
+    def _poll_interrupt() -> Optional[_RunInterruptError]:
+        if cancel_check_fn is not None and cancel_check_fn():
+            return _RunInterruptError(
+                outcome="cancelled",
+                status="cancelled",
+                error_class="safety",
+                halt_reason="Run cancelled by user.",
+            )
+        if kill_check_fn is not None:
+            kill_reason = kill_check_fn()
+            if kill_reason:
+                if kill_reason.startswith("supervisor_unreachable:"):
+                    return _RunInterruptError(
+                        outcome="blocked",
+                        status="blocked",
+                        error_class="safety",
+                        halt_reason=f"Fail-closed supervisor block: {kill_reason}",
+                    )
+                return _RunInterruptError(
+                    outcome="killed",
+                    status="killed",
+                    error_class="safety",
+                    halt_reason=f"Supervisor kill triggered: {kill_reason}",
+                )
+        return None
 
     async def _run_with_heartbeat(coro: Awaitable[Any], state: AgentState, step: str) -> Any:
         await _emit_heartbeat(state, step)
-        if heartbeat_fn is None:
-            return await coro
-        stop_ev = asyncio.Event()
-
-        async def _pulse_loop() -> None:
-            while not stop_ev.is_set():
-                try:
-                    await asyncio.wait_for(stop_ev.wait(), timeout=hb_interval_s)
-                    break
-                except (asyncio.TimeoutError, TimeoutError):
-                    await _emit_heartbeat(state, step)
-
-        bg = asyncio.create_task(_pulse_loop())
+        coro_task = asyncio.ensure_future(coro)
+        check_step = min(hb_interval_s, 0.2) if (kill_check_fn is not None or cancel_check_fn is not None) else hb_interval_s
+        last_hb = time.monotonic()
         try:
-            return await coro
+            while True:
+                intr = _poll_interrupt()
+                if intr is not None:
+                    coro_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await coro_task
+                    raise intr
+
+                if coro_task.done():
+                    return await coro_task
+
+                done, _ = await asyncio.wait({coro_task}, timeout=check_step)
+                if coro_task in done:
+                    return await coro_task
+
+                intr = _poll_interrupt()
+                if intr is not None:
+                    coro_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await coro_task
+                    raise intr
+
+                if heartbeat_fn is not None and (time.monotonic() - last_hb) >= hb_interval_s:
+                    await _emit_heartbeat(state, step)
+                    last_hb = time.monotonic()
         finally:
-            stop_ev.set()
-            try:
-                await bg
-            except Exception:
-                pass
+            if not coro_task.done():
+                coro_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await coro_task
 
     async def _save_ckpt(state: AgentState) -> None:
         if checkpoint_store and run_id:
@@ -756,8 +800,29 @@ def build_agent_graph(
                     actor_obj = _parse_actor_output(raw_content)
                 except (ValidationError, ValueError, json.JSONDecodeError) as exc2:
                     last_err = str(exc2)
+        except _RunInterruptError as exc:
+            _audit("kill", "actor_node", exc.outcome, {"status": exc.status, "halt_reason": exc.halt_reason}, outcome=exc.outcome, state_obj=state)
+            target_lc = (
+                TaskLifecycleState.CANCELLED
+                if exc.outcome == "cancelled"
+                else (TaskLifecycleState.BLOCKED if exc.outcome == "blocked" else TaskLifecycleState.KILLED)
+            )
+            _safe_transition(tracker, target_lc, exc.halt_reason)
+            return {
+                "status": exc.status,
+                "outcome": exc.outcome,
+                "error_class": exc.error_class,
+                "halt_reason": exc.halt_reason,
+                "critique": exc.halt_reason,
+                "tokens_used": tokens_used,
+                "cost_usd": cost_usd,
+                "elapsed_seconds_offset": time.monotonic() - started_at,
+                "lifecycle_state": tracker.state.value,
+                "lifecycle_history": tracker.history,
+            }
         except GatewayBudgetExhaustedError as exc:
             msg = str(exc)
+            _audit("budget", "actor_node", "budget_exhausted", {"error": msg, "tokens_used": tokens_used, "cost_usd": cost_usd}, outcome="killed", state_obj=state)
             _safe_transition(tracker, TaskLifecycleState.KILLED, msg)
             return {
                 "status": "budget_halted",
@@ -1079,6 +1144,7 @@ def build_agent_graph(
                 }
             blocked, block_reason = mut_engine.is_audit_blocked_path(target)
             if blocked:
+                _audit("policy", "audit_code", target, {"blocked": True, "reason": block_reason}, outcome="denied", state_obj=state)
                 await emit("error", f"[AUDIT BLOCKED] {block_reason}")
                 _safe_transition(tracker, TaskLifecycleState.BLOCKED, block_reason)
                 return {
@@ -1123,6 +1189,14 @@ def build_agent_graph(
             code = state.get("generated_code", "")
             await emit("telemetry", f"[MUTATION] Staging 5-step atomic pipeline for {target}")
             sim = await mut_engine.stage_and_verify_async(target, code)
+            _audit(
+                "mutation",
+                "sandbox_node",
+                f"stage:{target}",
+                {"passed": bool(sim["passed"]), "blocked": bool(sim.get("blocked")), "mutation_id": str(sim.get("mutation_id", ""))},
+                outcome="ok" if sim["passed"] else ("denied" if sim.get("blocked") else "error"),
+                state_obj=state,
+            )
             sim_payload = str(sim["header"]) + "\n\n" + str(sim["diff"])
             await emit("code", sim_payload)
             if sim["passed"]:
@@ -1167,14 +1241,40 @@ def build_agent_graph(
 
         if action == "promote_tool":
             await emit("telemetry", f"[LEARNED TOOL] Sandbox verifying candidate tool '{state.get('tool_name')}'...")
-            res = await _run_with_heartbeat(
-                run_python_sandbox_async(
-                    state.get("generated_code", ""),
-                    timeout_seconds=sandbox_timeout,
-                    learned_tools_dir=learn_engine.abs_tools_dir,
-                ),
-                state,
-                "sandbox_promote_tool",
+            try:
+                res = await _run_with_heartbeat(
+                    run_python_sandbox_async(
+                        state.get("generated_code", ""),
+                        timeout_seconds=sandbox_timeout,
+                        learned_tools_dir=learn_engine.abs_tools_dir,
+                    ),
+                    state,
+                    "sandbox_promote_tool",
+                )
+            except _RunInterruptError as exc:
+                _audit("kill", "sandbox_node", exc.outcome, {"status": exc.status, "halt_reason": exc.halt_reason}, outcome=exc.outcome, state_obj=state)
+                target_lc = (
+                    TaskLifecycleState.CANCELLED
+                    if exc.outcome == "cancelled"
+                    else (TaskLifecycleState.BLOCKED if exc.outcome == "blocked" else TaskLifecycleState.KILLED)
+                )
+                _safe_transition(tracker, target_lc, exc.halt_reason)
+                return {
+                    "status": exc.status,
+                    "outcome": exc.outcome,
+                    "error_class": exc.error_class,
+                    "halt_reason": exc.halt_reason,
+                    "critique": exc.halt_reason,
+                    "lifecycle_state": tracker.state.value,
+                    "lifecycle_history": tracker.history,
+                }
+            _audit(
+                "mutation",
+                "sandbox_node",
+                f"verify_tool:{state.get('tool_name') or ''}",
+                {"success": bool(res.success), "exit_code": res.exit_code},
+                outcome="ok" if res.success else "error",
+                state_obj=state,
             )
             _safe_transition(tracker, TaskLifecycleState.VERIFYING, "executed:promote_tool")
             if res.success:
@@ -1193,15 +1293,32 @@ def build_agent_graph(
 
         # Default: run_python
         await emit("telemetry", "[SANDBOX] Executing Python code in isolated sandbox...")
-        res = await _run_with_heartbeat(
-            run_python_sandbox_async(
-                state.get("generated_code", ""),
-                timeout_seconds=sandbox_timeout,
-                learned_tools_dir=learn_engine.abs_tools_dir,
-            ),
-            state,
-            "sandbox_run_python",
-        )
+        try:
+            res = await _run_with_heartbeat(
+                run_python_sandbox_async(
+                    state.get("generated_code", ""),
+                    timeout_seconds=sandbox_timeout,
+                    learned_tools_dir=learn_engine.abs_tools_dir,
+                ),
+                state,
+                "sandbox_run_python",
+            )
+        except _RunInterruptError as exc:
+            target_lc = (
+                TaskLifecycleState.CANCELLED
+                if exc.outcome == "cancelled"
+                else (TaskLifecycleState.BLOCKED if exc.outcome == "blocked" else TaskLifecycleState.KILLED)
+            )
+            _safe_transition(tracker, target_lc, exc.halt_reason)
+            return {
+                "status": exc.status,
+                "outcome": exc.outcome,
+                "error_class": exc.error_class,
+                "halt_reason": exc.halt_reason,
+                "critique": exc.halt_reason,
+                "lifecycle_state": tracker.state.value,
+                "lifecycle_history": tracker.history,
+            }
         _audit(
             "tool_exec",
             "sandbox_node",
@@ -1478,8 +1595,31 @@ def build_agent_graph(
                         break
                     except (ValidationError, ValueError, json.JSONDecodeError) as exc:
                         last_val_err = str(exc)
+            except _RunInterruptError as exc:
+                _audit("kill", "critic_node", exc.outcome, {"status": exc.status, "halt_reason": exc.halt_reason}, outcome=exc.outcome, state_obj=state)
+                target_lc = (
+                    TaskLifecycleState.CANCELLED
+                    if exc.outcome == "cancelled"
+                    else (TaskLifecycleState.BLOCKED if exc.outcome == "blocked" else TaskLifecycleState.KILLED)
+                )
+                _safe_transition(tracker, target_lc, exc.halt_reason)
+                await emit("critic" if exc.outcome != "blocked" else "error", f"[{exc.outcome.upper()}] {exc.halt_reason}")
+                intr_res = {
+                    "critique": exc.halt_reason,
+                    "status": exc.status,
+                    "outcome": exc.outcome,
+                    "error_class": exc.error_class,
+                    "halt_reason": exc.halt_reason,
+                    "tokens_used": tokens_used,
+                    "cost_usd": cost_usd,
+                    "lifecycle_state": tracker.state.value,
+                    "lifecycle_history": tracker.history,
+                }
+                await _save_ckpt({**state, **intr_res})
+                return intr_res
             except GatewayBudgetExhaustedError as exc:
                 msg = str(exc)
+                _audit("budget", "critic_node", "budget_exhausted", {"error": msg, "tokens_used": tokens_used, "cost_usd": cost_usd}, outcome="killed", state_obj=state)
                 _safe_transition(tracker, TaskLifecycleState.KILLED, msg)
                 halt_res = {
                     "critique": msg,
@@ -1542,7 +1682,9 @@ def build_agent_graph(
                     enforced_faults.append(f"Grounding fault: {g_report.reason}")
                     directive = f"Abstain or provide verified citations only: {g_report.reason}"
                 else:
-                    bind_err = await _apply_approved_side_effects(state, generated_code, mut_engine, learn_engine, emit)
+                    bind_err = await _apply_approved_side_effects(
+                        state, generated_code, mut_engine, learn_engine, emit, audit_fn=_audit
+                    )
                     if bind_err is not None:
                         _safe_transition(tracker, TaskLifecycleState.PLANNING, "side_effect_rejected")
                         bind_err["lifecycle_state"] = tracker.state.value
@@ -1744,6 +1886,7 @@ async def _apply_approved_side_effects(
     mut_engine: MutationEngine,
     learn_engine: LearningEngine,
     emit: EmitEventFn,
+    audit_fn: Optional[Any] = None,
 ) -> Optional[dict[str, Any]]:
     action = state.get("action", "")
     if action == "mutate_code" and state.get("pending_mutation_id"):
@@ -1752,6 +1895,8 @@ async def _apply_approved_side_effects(
         bound = await asyncio.to_thread(mut_engine.record_critic_approval, mut_id, expected_sha)
         if not bound.get("ok"):
             err_msg = str(bound.get("error", "Failed to bind critic approval"))
+            if audit_fn is not None:
+                audit_fn("mutation", "side_effects", f"approve:{mut_id}", {"error": err_msg}, outcome="denied", state_obj=state)
             await emit("error", f"[MUTATION APPROVAL FAULT] {err_msg}")
             return {"critique": err_msg, "status": "rejected"}
 
@@ -1759,10 +1904,23 @@ async def _apply_approved_side_effects(
             applied = await asyncio.to_thread(mut_engine.apply_mutation, mut_id, True, expected_sha)
             if not applied.get("ok"):
                 err_msg = str(applied.get("error", "Atomic swap failed"))
+                if audit_fn is not None:
+                    audit_fn("mutation", "side_effects", f"apply:{mut_id}", {"error": err_msg}, outcome="error", state_obj=state)
                 await emit("error", f"[MUTATION ROLLBACK] {err_msg}")
                 return {"critique": err_msg, "status": "rejected"}
+            if audit_fn is not None:
+                audit_fn(
+                    "mutation",
+                    "side_effects",
+                    f"apply:{mut_id}",
+                    {"target_file": applied.get("target_file")},
+                    outcome="ok",
+                    state_obj=state,
+                )
             await emit("telemetry", f"[MUTATION APPLIED] {applied.get('target_file')} swapped atomically ({mut_id}).")
         else:
+            if audit_fn is not None:
+                audit_fn("mutation", "side_effects", f"stage_approved:{mut_id}", {"sha256": str(expected_sha)[:12]}, outcome="ok", state_obj=state)
             await emit(
                 "telemetry",
                 f"[MUTATION STAGED] {mut_id} critic-approved (sha256={str(expected_sha)[:12]}). Set ALLOW_LIVE_MUTATIONS=true or POST /mutations/{mut_id}/apply.",
@@ -1777,15 +1935,21 @@ async def _apply_approved_side_effects(
         )
         if not promoted.get("ok"):
             err_msg = str(promoted.get("error", "Tool promotion failed"))
+            if audit_fn is not None:
+                audit_fn("mutation", "side_effects", f"promote_tool:{state['tool_name']}", {"error": err_msg}, outcome="denied", state_obj=state)
             await emit("critic", f"[CRITIC REJECTED] Faults: {err_msg} | Directive: Fix tool code.")
             return {"critique": err_msg, "status": "rejected"}
         if promoted.get("staged_only"):
+            if audit_fn is not None:
+                audit_fn("mutation", "side_effects", f"stage_tool:{state['tool_name']}", {"mutation_id": promoted.get("mutation_id")}, outcome="ok", state_obj=state)
             await emit(
                 "telemetry",
                 f"[LEARNED TOOL STAGED] {promoted.get('mutation_id')} critic-approved; ALLOW_LIVE_MUTATIONS=false prevented live promotion.",
             )
         else:
             tool_info = promoted["tool"]
+            if audit_fn is not None:
+                audit_fn("mutation", "side_effects", f"promote_tool:{tool_info['name']}", {"file_path": tool_info["file_path"]}, outcome="ok", state_obj=state)
             await emit("telemetry", f"[LEARNED TOOL] Promoted '{tool_info['name']}' -> {tool_info['file_path']}")
 
     return None

@@ -97,9 +97,10 @@ class Phase3SandboxAndWebTests(unittest.TestCase):
         captured: dict[str, object] = {}
 
         class _FakeProc:
-            returncode = 0
-            stdout = None
-            stderr = None
+            def __init__(self) -> None:
+                self.returncode = 0
+                self.stdout = None
+                self.stderr = None
 
             async def wait(self):
                 return 0
@@ -241,9 +242,10 @@ class Phase3SandboxAndWebTests(unittest.TestCase):
         captured: dict[str, object] = {}
 
         class _FakeProc:
-            returncode = 0
-            stdout = None
-            stderr = None
+            def __init__(self) -> None:
+                self.returncode = 0
+                self.stdout = None
+                self.stderr = None
 
             async def wait(self):
                 return 0

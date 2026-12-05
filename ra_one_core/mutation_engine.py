@@ -1,10 +1,12 @@
 import ast
 import asyncio
+import contextlib
 import difflib
 import hashlib
 import hmac
 import importlib
 import json
+import logging
 import os
 import posixpath
 import re
@@ -19,12 +21,14 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Iterator, Optional
 
+logger = logging.getLogger("ra_one.mutation")
+
+from sandbox import run_python_sandbox, run_python_sandbox_async
+
 try:
     import fcntl
 except ImportError:
     fcntl = None  # type: ignore[assignment]
-
-from sandbox import run_python_sandbox, run_python_sandbox_async
 
 
 IMMUTABLE_KERNEL_FILES = {
@@ -302,7 +306,8 @@ def _compute_tree_sha256(root_dir: str) -> str:
                         if not chunk:
                             break
                         h.update(chunk)
-            except OSError:
+            except OSError as exc:
+                logger.debug("Skipping unreadable file during tree digest (%s): %s", rel, exc)
                 continue
             h.update(b"\x00")
     return h.hexdigest()
@@ -617,8 +622,11 @@ class MutationEngine:
         ipc_client: Optional[Any] = None,
         policy_context: Optional[Any] = None,
         post_flip_check_code: Optional[str] = None,
+        approval_token: str = "",
+        staged_result: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
-        """End-to-end Tier-B evolution: policy -> stage candidate -> test/canary -> audit -> supervisor promote/auto-revert (R8)."""
+        """End-to-end Tier-B evolution: policy -> stage candidate -> operator approval -> supervisor promote/auto-revert (R8/S1)."""
+        _ = post_flip_check_code
         if not self.is_live_mutations_enabled():
             return {
                 "ok": False,
@@ -643,14 +651,26 @@ class MutationEngine:
                     "error": decision.reason,
                 }
 
-        staged = self.stage_tier_b_candidate(
-            target_file=target_file,
-            new_code=new_code,
-            releases_root=releases_root,
-            candidates_root=candidates_root,
-            test_cmd=test_cmd,
-            canary_code=canary_code,
-        )
+        effective_ipc = ipc_client
+        if effective_ipc is None:
+            sock_path = os.getenv("RA_ONE_SUPERVISOR_SOCKET", "").strip()
+            if sock_path:
+                from supervisor.ipc import SupervisorIPCClient
+
+                effective_ipc = SupervisorIPCClient(socket_path=sock_path)
+
+        use_ipc = effective_ipc is not None and getattr(effective_ipc, "configured", False)
+        if staged_result is not None:
+            staged = dict(staged_result)
+        else:
+            staged = self.stage_tier_b_candidate(
+                target_file=target_file,
+                new_code=new_code,
+                releases_root=releases_root,
+                candidates_root=candidates_root,
+                test_cmd=None if use_ipc else test_cmd,
+                canary_code=None if use_ipc else canary_code,
+            )
         if not staged.get("ok"):
             return {
                 "ok": False,
@@ -663,23 +683,14 @@ class MutationEngine:
         cand_dir = str(staged["candidate_dir"])
         cand_sha = str(staged["candidate_sha256"])
 
-        effective_ipc = ipc_client
-        if effective_ipc is None:
-            sock_path = os.getenv("RA_ONE_SUPERVISOR_SOCKET", "").strip()
-            if sock_path:
-                from supervisor.ipc import SupervisorIPCClient
-
-                effective_ipc = SupervisorIPCClient(socket_path=sock_path)
-
-        # Preferred split-process path: hand candidate dir + expected SHA-256 to external Supervisor over IPC
-        if effective_ipc is not None and getattr(effective_ipc, "configured", False):
+        # Preferred split-process path: supervisor validates operator approval token and runs supervisor-side policy in sandbox_runner.
+        if use_ipc:
             prom = effective_ipc.promote_candidate(
                 candidate_dir=cand_dir,
                 target_file=str(staged["target_file"]),
                 expected_sha256=cand_sha,
-                canary_code=canary_code,
-                test_cmd=test_cmd,
-                post_flip_check_code=post_flip_check_code,
+                mutation_id=str(staged["mutation_id"]),
+                approval_token=approval_token,
             )
             if not prom.get("ok"):
                 return {
@@ -841,10 +852,8 @@ class MutationEngine:
             os.replace(tmp_path, dest_path)
         except Exception:
             if os.path.exists(tmp_path):
-                try:
+                with contextlib.suppress(OSError):
                     os.remove(tmp_path)
-                except OSError:
-                    pass
             raise
 
     def _read_ledger_unlocked(self) -> list[dict[str, Any]]:
@@ -887,10 +896,8 @@ class MutationEngine:
                 if snap:
                     real_snap = os.path.realpath(str(snap))
                     if real_snap not in kept_snaps and os.path.exists(real_snap):
-                        try:
+                        with contextlib.suppress(OSError):
                             os.remove(real_snap)
-                        except OSError:
-                            pass
 
         self._atomic_write_text(self.ledger_path, json.dumps(kept, indent=2))
 

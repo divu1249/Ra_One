@@ -4,12 +4,12 @@ import threading
 import time
 from typing import Any, Optional
 
+from redaction import redact_data, redact_secrets
+
 try:
     import fcntl
 except ImportError:
     fcntl = None  # type: ignore[assignment]
-
-from redaction import redact_data, redact_secrets
 
 
 class TelemetryExporter:

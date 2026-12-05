@@ -5,18 +5,34 @@ import os
 import threading
 import time
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from typing import Any, Iterator, Optional
+
+from redaction import redact_data, redact_secrets
 
 try:
     import fcntl
 except ImportError:
     fcntl = None  # type: ignore[assignment]
 
-from redaction import redact_data, redact_secrets
-
 
 GENESIS_HASH = "0" * 64
+SECURITY_AUDIT_EVENT_TYPES = frozenset(
+    {
+        "auth",
+        "policy",
+        "security",
+        "security_pack",
+        "security_scan",
+        "mutation",
+        "tier_b_promote",
+        "budget",
+        "kill",
+        "supervisor",
+        "tool_exec",
+        "llm_call",
+    }
+)
 
 
 def _canonical_json(payload: dict[str, Any]) -> str:
@@ -151,6 +167,8 @@ class AuditLogger:
 
         client = self._resolve_ipc_client()
         if client is not None and getattr(client, "configured", False):
+            is_security_event = safe_type in SECURITY_AUDIT_EVENT_TYPES
+            anchored_ok = False
             try:
                 anchor_resp = client.audit_anchor(self.log_path, int(record["seq"]), str(record["entry_hash"]))
                 if not anchor_resp.get("ok"):
@@ -159,21 +177,29 @@ class AuditLogger:
                         raise RuntimeError(self.last_anchor_error)
                 else:
                     self.last_anchor_error = ""
-                    try:
-                        client.audit_append(
-                            event_type="agent_audit_mirror",
-                            actor=safe_actor,
-                            action=safe_action,
-                            details={"log_path": self.log_path, "seq": record["seq"], "entry_hash": record["entry_hash"]},
-                            outcome=safe_outcome,
-                            run_id=safe_run_id,
-                        )
-                    except Exception:
-                        pass
+                    anchored_ok = True
             except Exception as exc:
                 self.last_anchor_error = str(exc)
                 if self._require_anchor:
                     raise
+
+            if anchored_ok or is_security_event:
+                mirror_details = {
+                    **safe_details,
+                    "log_path": self.log_path,
+                    "seq": record["seq"],
+                    "entry_hash": record["entry_hash"],
+                    "mirrored_from": "agent_audit",
+                }
+                with suppress(OSError, ValueError, RuntimeError):
+                    client.audit_append(
+                        event_type=safe_type,
+                        actor=safe_actor,
+                        action=safe_action,
+                        details=mirror_details,
+                        outcome=safe_outcome,
+                        run_id=safe_run_id,
+                    )
 
         return record
 

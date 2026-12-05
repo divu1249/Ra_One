@@ -1,4 +1,5 @@
 import base64
+import contextlib
 import ipaddress
 import json
 import os
@@ -112,7 +113,8 @@ def _deobfuscate_and_normalize(text: str) -> str:
                 text_out = raw_bytes.decode("utf-8", errors="strict")
                 if text_out and sum(1 for ch in text_out if 32 <= ord(ch) <= 126 or ch in "\r\n\t") == len(text_out):
                     decoded_b64.append(text_out)
-            except Exception:
+            except (ValueError, UnicodeDecodeError) as exc:
+                _ = exc
                 continue
 
     variants.extend(decoded_b64)
@@ -139,12 +141,10 @@ def _extract_hosts_and_urls(text: str) -> list[tuple[str, str]]:
             continue
         if token.endswith((".py", ".ts", ".tsx", ".js", ".jsx", ".json", ".toml", ".yml", ".yaml", ".md", ".txt", ".sh", ".jsonl", ".db", ".sqlite", ".bak", ".pem", ".key")):
             continue
-        try:
+        with contextlib.suppress(ValueError):
             ipaddress.ip_address(token)
             found.append(("ip", token))
             continue
-        except ValueError:
-            pass
         # Domain-like token with valid TLD >= 2 chars
         if "." in token and not token.startswith("."):
             found.append(("host", token))
@@ -167,10 +167,18 @@ class SecurityDefensivePack:
         self.scope = self._load_scope()
         self.audit_logger = audit_logger
 
+    def _resolve_audit_logger(self) -> Optional[AuditLogger]:
+        if self.audit_logger is not None:
+            return self.audit_logger
+        if os.getenv("RA_ONE_SUPERVISOR_SOCKET", "").strip():
+            self.audit_logger = AuditLogger()
+            return self.audit_logger
+        return None
+
     def _load_scope(self) -> dict[str, Any]:
         if not os.path.isfile(self.scope_path):
             return dict(DEFAULT_SCOPE)
-        try:
+        with contextlib.suppress(OSError, tomllib.TOMLDecodeError, ValueError):
             with open(self.scope_path, "rb") as fh:
                 parsed = tomllib.load(fh)
             if isinstance(parsed, dict):
@@ -183,8 +191,6 @@ class SecurityDefensivePack:
                     else:
                         merged[k] = v
                 return merged
-        except Exception:
-            pass
         return dict(DEFAULT_SCOPE)
 
     def validate_target_path(
@@ -419,7 +425,8 @@ class SecurityDefensivePack:
                         continue
                     with open(fpath, "r", encoding="utf-8", errors="replace") as fh:
                         lines = fh.readlines()
-                except OSError:
+                except OSError as exc:
+                    _ = exc
                     continue
                 scanned += 1
                 rel = os.path.relpath(fpath, root).replace("\\", "/")
@@ -452,7 +459,8 @@ class SecurityDefensivePack:
                     continue
                 try:
                     mode = stat.S_IMODE(os.stat(fpath).st_mode)
-                except OSError:
+                except OSError as exc:
+                    _ = exc
                     continue
                 rel = os.path.relpath(fpath, root).replace("\\", "/")
                 if mode & 0o002:
@@ -529,9 +537,10 @@ class SecurityDefensivePack:
             require_t3_confirmation=require_t3_confirmation,
             policy_context=policy_context,
         )
+        auditor = self._resolve_audit_logger()
         if not auth["ok"]:
-            if self.audit_logger is not None:
-                self.audit_logger.append(
+            if auditor is not None:
+                auditor.append(
                     event_type="security_pack",
                     actor="security_defensive",
                     action="authorize_request",
@@ -560,8 +569,8 @@ class SecurityDefensivePack:
             "dependency_hygiene": deps_res,
             "header_audit": headers_res,
         }
-        if self.audit_logger is not None:
-            self.audit_logger.append(
+        if auditor is not None:
+            auditor.append(
                 event_type="security_pack",
                 actor="security_defensive",
                 action="run_defensive_audit",

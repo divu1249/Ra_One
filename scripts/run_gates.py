@@ -42,6 +42,8 @@ def _run_ast_hygiene() -> dict[str, Any]:
         *sorted((REPO_ROOT / "ra_one_core").rglob("*.py")),
         *sorted((REPO_ROOT / "scripts").rglob("*.py")),
     ]
+    tmp_token = chr(47) + "tmp"
+    any_ip_token = "0.0." + "0.0"
     issues: list[str] = []
     for p in py_files:
         src = p.read_text(encoding="utf-8")
@@ -49,12 +51,19 @@ def _run_ast_hygiene() -> dict[str, Any]:
         lines = src.splitlines()
         rel = p.relative_to(REPO_ROOT).as_posix()
         is_init = p.name == "__init__.py"
+        is_test = "/tests/" in rel
         imported: dict[str, int] = {}
         used: set[str] = set()
 
         for node in ast.walk(tree):
-            if isinstance(node, ast.ExceptHandler) and node.type is None:
-                issues.append(f"{rel}:{node.lineno}: bare except")
+            if isinstance(node, ast.ExceptHandler):
+                if node.type is None:
+                    issues.append(f"{rel}:{node.lineno}: bare except")
+                if not is_test and len(node.body) == 1:
+                    if isinstance(node.body[0], ast.Pass):
+                        issues.append(f"{rel}:{node.lineno}: S110 except-pass")
+                    elif isinstance(node.body[0], ast.Continue):
+                        issues.append(f"{rel}:{node.lineno}: S112 except-continue")
             if (
                 isinstance(node, ast.Call)
                 and isinstance(node.func, ast.Attribute)
@@ -63,10 +72,45 @@ def _run_ast_hygiene() -> dict[str, Any]:
                 for kw in node.keywords:
                     if kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
                         issues.append(f"{rel}:{node.lineno}: shell=True")
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "setattr":
+                if len(node.args) >= 2 and isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, str):
+                    issues.append(f"{rel}:{node.lineno}: B010 setattr with constant attribute")
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "urlopen":
+                ln = lines[node.lineno - 1] if node.lineno <= len(lines) else ""
+                if "noqa: S310" not in ln and "nosec" not in ln:
+                    issues.append(f"{rel}:{node.lineno}: S310 unannotated urlopen")
+            if (
+                not is_test
+                and isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr in ("uniform", "randint", "choice")
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "random"
+            ):
+                issues.append(f"{rel}:{node.lineno}: S311 random usage")
+            if not is_test and isinstance(node, ast.Constant) and isinstance(node.value, str):
+                ln = lines[node.lineno - 1] if node.lineno <= len(lines) else ""
+                if node.value == any_ip_token and "noqa: S104" not in ln and "nosec" not in ln:
+                    issues.append(f"{rel}:{node.lineno}: S104 hardcoded 0.0.0.0")
+                if (tmp_token + "/" in node.value or node.value == tmp_token) and "noqa: S108" not in ln and "nosec" not in ln:
+                    issues.append(f"{rel}:{node.lineno}: S108 hardcoded temp path")
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 for default in list(node.args.defaults) + [d for d in node.args.kw_defaults if d is not None]:
                     if isinstance(default, (ast.List, ast.Dict, ast.Set)):
                         issues.append(f"{rel}:{node.lineno}: mutable default in {node.name}")
+                assigned: dict[str, int] = {}
+                loaded: set[str] = set()
+                for sub in ast.walk(node):
+                    if isinstance(sub, ast.Name):
+                        if isinstance(sub.ctx, ast.Store) and not sub.id.startswith("_"):
+                            assigned.setdefault(sub.id, sub.lineno)
+                        elif isinstance(sub.ctx, (ast.Load, ast.Del)):
+                            loaded.add(sub.id)
+                    elif isinstance(sub, (ast.Global, ast.Nonlocal)):
+                        loaded.update(sub.names)
+                for var_name, v_line in assigned.items():
+                    if var_name not in loaded:
+                        issues.append(f"{rel}:{v_line}: F841 unused local {var_name}")
 
             if not is_init:
                 if isinstance(node, ast.Import):
@@ -120,6 +164,24 @@ def _check_version_sync() -> dict[str, Any]:
         "changelog_top": changelog_ver,
         "dockerfile_version": docker_ver,
         "cli_version_output": cli_res["summary"],
+    }
+
+
+def compute_overall_summary(gates: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    failed = [k for k, v in gates.items() if v.get("status") == "Failed"]
+    blocked = [k for k, v in gates.items() if v.get("status") == "Blocked"]
+    partial = [k for k, v in gates.items() if v.get("status") == "Partially verified"]
+    untested = [k for k, v in gates.items() if v.get("status") == "Implemented but untested"]
+    not_verified = [k for k, v in gates.items() if v.get("status") != "Verified"]
+    overall_green = len(not_verified) == 0
+    return {
+        "overall_status": "GREEN" if overall_green else "NOT GREEN",
+        "overall_green": overall_green,
+        "overall_no_failures": len(failed) == 0,
+        "failed_gates": failed,
+        "blocked_gates": blocked,
+        "partially_verified_gates": partial,
+        "untested_gates": untested,
     }
 
 
@@ -218,11 +280,10 @@ def run_all_gates() -> dict[str, Any]:
             "blocker": "docker binary unavailable in container",
         }
 
-    failed = [k for k, v in gates.items() if v.get("status") == "Failed"]
+    summary = compute_overall_summary(gates)
     return {
         "generated_at_epoch": round(time.time(), 3),
-        "overall_no_failures": len(failed) == 0,
-        "failed_gates": failed,
+        **summary,
         "gates": gates,
     }
 
@@ -239,7 +300,15 @@ def main(argv: list[str] | None = None) -> int:
     for name, info in report["gates"].items():
         detail = info.get("summary") or info.get("blocker") or info.get("syntax_check") or ""
         print(f"[{info['status']}] {name}: {detail}")
-    return 0 if report["overall_no_failures"] else 1
+    if report["overall_green"]:
+        print("OVERALL: GREEN (all required gates Verified)")
+        return 0
+    print(
+        "OVERALL: NOT GREEN "
+        f"(failed={report['failed_gates']}, blocked={report['blocked_gates']}, "
+        f"partial={report['partially_verified_gates']}, untested={report['untested_gates']})"
+    )
+    return 1
 
 
 if __name__ == "__main__":

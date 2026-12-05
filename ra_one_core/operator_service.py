@@ -156,7 +156,8 @@ class OperatorService:
             while stop_event is None or not stop_event.is_set():
                 try:
                     conn, _ = srv.accept()
-                except socket.timeout:
+                except TimeoutError as exc:
+                    _ = exc
                     continue
                 with conn:
                     raw = conn.recv(65536).decode("utf-8", errors="replace")

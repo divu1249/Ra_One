@@ -67,6 +67,24 @@ class SupervisorDaemon:
         started = time.time()
 
         while True:
+            if self.supervisor.is_kill_latched() is not None:
+                self.supervisor.check_and_apply_reset()
+            latch = self.supervisor.is_kill_latched()
+            if latch is not None:
+                act_res = cut_actuators(controller=self.supervisor.actuators, watchdog=self.supervisor.watchdog)
+                out = {
+                    "killed": True,
+                    "reset_required": True,
+                    "circuit_breaker": False,
+                    "outcome": "killed",
+                    "exit_code": 4,
+                    "restarts": restarts,
+                    "reason": str(latch.get("reason") or "kill_latched"),
+                    "actuators": act_res,
+                }
+                self.supervisor.append_event("daemon_halted_latched", out)
+                return out
+
             pre_trigger = self.supervisor.check_triggers(started, health_check_fn=None)
             if pre_trigger is not None and not pre_trigger.startswith("dead_man_lease_expired"):
                 act_res = cut_actuators(controller=self.supervisor.actuators, watchdog=self.supervisor.watchdog)
